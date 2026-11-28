@@ -861,6 +861,7 @@ final class CfH2Pool {
     // --- линия: соединение HTTP/2 с одним доменом
 
     final class Lane {
+        final int dc;
         final String host;
         final int id;
         Transport transport;
@@ -872,7 +873,8 @@ final class CfH2Pool {
         long replyBufferBytes;
         int capacityRotations;
 
-        Lane(String host, int id) {
+        Lane(String host, int id, int dc) {
+            this.dc = dc;
             this.host = host;
             this.id = id;
         }
@@ -944,7 +946,7 @@ final class CfH2Pool {
     private volatile boolean closed;
 
     CfH2Pool(TgWsProxy proxy) {
-        this(proxy, (host, lane) -> new H2OkHttpTransport(host, lane), null);
+        this(proxy, (host, lane) -> new H2OkHttpTransport(host, lane, proxy.config()), null);
     }
 
     CfH2Pool(TgWsProxy proxy, TransportFactory transports, ExecutorService executor) {
@@ -1006,7 +1008,7 @@ final class CfH2Pool {
                     synchronized (this) {
                         laneId = ++nextLane;
                     }
-                    lane = new Lane(host, laneId);
+                    lane = new Lane(host, laneId, dc);
                     lane.transport = transports.create(host, lane);
                     try {
                         lane.transport.preflight();
@@ -1183,7 +1185,7 @@ final class CfH2Pool {
 
     /** Для проверок: линия с заданным транспортом и новый канал на ней. */
     Channel channelForTest(Transport transport, String label) {
-        Lane lane = new Lane("test", 1);
+        Lane lane = new Lane("test", 1, 0);
         lane.transport = transport;
         synchronized (lane) {
             return new Channel(lane, 1, label);

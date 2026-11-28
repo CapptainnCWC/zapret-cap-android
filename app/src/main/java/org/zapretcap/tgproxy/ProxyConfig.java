@@ -26,6 +26,37 @@ public final class ProxyConfig {
     public boolean cfproxyH2Media = true;
     public boolean disableSecure;
     public boolean forceTestDc;
+    private Map<Integer, Integer> testSocksPorts;
+    private int testFallback;
+
+    boolean testingProfile() {
+        return testSocksPorts != null;
+    }
+
+    boolean strictRoute(int dcRoute) {
+        return testingProfile() || Dialer.hasRoute(dcRoute);
+    }
+
+    int socksPort(int dcRoute) {
+        return testingProfile() ? testSocksPorts.getOrDefault(dcRoute, testFallback) : Dialer.socksPort(dcRoute);
+    }
+
+    public ProxyConfig forProfileTest(int fallback, Map<Integer, Integer> ports, String probeSecret) {
+        ProxyConfig test = new ProxyConfig();
+        test.port = 0;
+        test.secret = probeSecret;
+        test.testSocksPorts = new LinkedHashMap<>(ports);
+        test.testFallback = fallback;
+        test.dcRedirects = new LinkedHashMap<>(dcRedirects);
+        test.bufferSize = bufferSize;
+        test.poolSize = poolSize;
+        test.fallbackCfproxy = fallbackCfproxy;
+        test.cfproxyUserDomains = new ArrayList<>(cfproxyUserDomains);
+        test.cfproxyWorkerDomains = new ArrayList<>(cfproxyWorkerDomains);
+        test.cfproxyH2Media = cfproxyH2Media;
+        test.disableSecure = disableSecure;
+        return test;
+    }
 
     public boolean h2Enabled() {
         return cfproxyH2Media && fallbackCfproxy && !disableSecure && !forceTestDc;

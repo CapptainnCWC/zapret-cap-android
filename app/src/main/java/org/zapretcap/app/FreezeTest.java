@@ -114,17 +114,25 @@ final class FreezeTest {
         return targets.size();
     }
 
+    List<String> hosts() {
+        java.util.Set<String> hosts = new java.util.LinkedHashSet<>();
+        for (Target target : targets) {
+            hosts.add(target.host);
+        }
+        return new ArrayList<>(hosts);
+    }
+
     int probesPerRun() {
         return targets.size() * probes.length;
     }
 
     /** Все запросы сразу: каждый ограничен таймаутом, поэтому прогон занимает около 5 секунд. */
-    Score run(int socksPort) throws InterruptedException {
+    Score run(int socksPort, BuilderLog log, String check) throws InterruptedException {
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, probesPerRun()));
         List<Future<Status>> results = new ArrayList<>();
         for (Target target : targets) {
             for (Probe probe : probes) {
-                results.add(pool.submit(() -> probe(target, probe, socksPort)));
+                results.add(pool.submit(() -> probe(target, probe, socksPort, log, check)));
             }
         }
         int ok = 0;
@@ -150,7 +158,8 @@ final class FreezeTest {
         return new Score(ok, fail, frozen);
     }
 
-    private Status probe(Target target, Probe probe, int socksPort) {
+    private Status probe(Target target, Probe probe, int socksPort, BuilderLog log, String check) {
+        long start = System.nanoTime();
         long deadline = System.currentTimeMillis() + TIMEOUT_MS;
         Socket[] open = new Socket[2];
         // запись может встать навсегда, если цензор перестал пропускать пакеты: по таймауту сокет просто закрываем
@@ -160,6 +169,8 @@ final class FreezeTest {
         }, TIMEOUT_MS, TimeUnit.MILLISECONDS);
         long sent = 0;
         long received = 0;
+        Status status = Status.FAIL;
+        String error = null;
         try {
             int port = probe == Probe.HTTP ? 80 : 443;
             open[0] = Dialer.tcp(target.address.getHostAddress(), port, CONNECT_TIMEOUT_MS, socksPort);
@@ -200,16 +211,21 @@ final class FreezeTest {
                     break;
                 }
             }
-            return received > 0 ? Status.OK : Status.FAIL;
+            status = received > 0 ? Status.OK : Status.FAIL;
         } catch (IOException | RuntimeException e) {
             // данные ушли, ответа нет, упёрлись в таймаут: это и есть замирание
             boolean timedOut = System.currentTimeMillis() >= deadline - 100;
-            return sent > 0 && received == 0 && timedOut ? Status.FROZEN : Status.FAIL;
+            status = sent > 0 && received == 0 && timedOut ? Status.FROZEN : Status.FAIL;
+            error = e.getClass().getSimpleName();
         } finally {
             watchdog.cancel(false);
             Dialer.closeQuietly(open[1]);
             Dialer.closeQuietly(open[0]);
+            log.detail("freeze_probe", check, "host", target.host, "provider", target.provider,
+                    "protocol", probe.name(), "status", status.name(), "error", error,
+                    "sent_bytes", sent, "received_bytes", received, "duration_ms", (System.nanoTime() - start) / 1_000_000L);
         }
+        return status;
     }
 
     private static int remaining(long deadline) {

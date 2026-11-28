@@ -7,12 +7,14 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
@@ -30,6 +32,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -41,8 +44,11 @@ import java.util.concurrent.RejectedExecutionException;
  */
 public class BypassVpnService extends VpnService {
     private static final String TAG = "ZapretCap";
+    private static final String YOUTUBE_PACKAGE = YoutubePlaybackRequest.PACKAGE;
+    private static final String YOUTUBE_MUSIC_PACKAGE = "com.google.android.apps.youtube.music";
     static final String ACTION_START = "org.zapretcap.app.START";
     static final String ACTION_STOP = "org.zapretcap.app.STOP";
+    static final String ACTION_YOUTUBE_PLAYBACK = "org.zapretcap.app.PLAYBACK_TEST";
 
     private static final String TUN_IPV4 = "198.18.0.1";
     private static final String TUN_IPV6 = "fc00::1";
@@ -101,6 +107,13 @@ public class BypassVpnService extends VpnService {
             onNetworkEvent();
         }
     };
+    /** Во время теста default callback относится к самому VPN и может не сообщить о потере его физической сети. */
+    private final ConnectivityManager.NetworkCallback playbackNetworkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onLost(Network network) {
+            onNetworkEvent();
+        }
+    };
 
     private ParcelFileDescriptor tun;
     private volatile Process ciadpi;
@@ -110,12 +123,17 @@ public class BypassVpnService extends VpnService {
     private Network network;
     private boolean tunHasIpv6;
     private boolean networkCallbackRegistered;
+    private boolean playbackNetworkCallbackRegistered;
     /** Порт работающего движка обхода. Нужен самому приложению, например чтобы скачать списки, когда GitHub закрыт. */
     static volatile int enginePort;
     private DnsForwarder dns;
     private int dnsPort;
     private int quickRestarts;
     private long lastEngineStart;
+    private YoutubePlaybackRequest playbackSession;
+    static volatile YoutubePlaybackRequest udpExperiment;
+    private boolean restoreAfterPlayback;
+    private boolean youtubeOnlyProfile;
 
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences("settings", MODE_PRIVATE);
@@ -133,11 +151,40 @@ public class BypassVpnService extends VpnService {
             runOnWorker(() -> stop(null));
             return START_NOT_STICKY;
         }
+        if (intent != null && ACTION_YOUTUBE_PLAYBACK.equals(intent.getAction())) {
+            YoutubePlaybackRequest request = intent.getBooleanExtra("udp_experiment", false)
+                    ? udpExperiment : ConfigTester.playbackRequest();
+            showNotification(getString(R.string.test_youtube_player));
+            if (request != null) {
+                request.service = this;
+                runOnWorker(() -> beginPlayback(request));
+            } else {
+                runOnWorker(() -> {
+                    if (tun == null) {
+                        stop(null);
+                    } else {
+                        showNotification(strategy);
+                    }
+                });
+            }
+            return AppState.phase == AppState.Phase.ON ? START_STICKY : START_NOT_STICKY;
+        }
         // Без intent и без ACTION_START служба поднята системой: постоянная VPN или перезапуск после сбоя
         String kind = NetKind.current(this);
         String name = Data.strategyFor(this, kind);
         showNotification(name);
-        runOnWorker(() -> start(name));
+        runOnWorker(() -> {
+            if (playbackSession != null) {
+                YoutubePlaybackRequest request = playbackSession;
+                request.finish("cancelled");
+                playbackSession = null;
+                releaseEngines();
+                start(name);
+                request.restored.countDown();
+            } else {
+                start(name);
+            }
+        });
         return START_STICKY;
     }
 
@@ -159,6 +206,15 @@ public class BypassVpnService extends VpnService {
      * движка они сразу получают обрыв и переподключаются, а выбор конфига и кэш движка соответствуют новой сети.
      */
     private void onNetworkSettled() {
+        if (playbackSession != null) {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (!NetKind.isPhysical(manager.getNetworkCapabilities(playbackSession.network))) {
+                Log.i(TAG, "Playback physical network lost: " + playbackSession.network);
+                playbackSession.finish("network_changed");
+                restorePlayback(playbackSession);
+            }
+            return;
+        }
         Network next = NetKind.physical(this);
         if (ciadpi == null || next == null || next.equals(network)) {
             return;
@@ -187,6 +243,11 @@ public class BypassVpnService extends VpnService {
     }
 
     private void restartAfterFailure(String reason) {
+        if (playbackSession != null) {
+            playbackSession.finish("vpn_error");
+            restorePlayback(playbackSession);
+            return;
+        }
         long now = System.currentTimeMillis();
         quickRestarts = now - lastEngineStart < QUICK_RESTART_MS ? quickRestarts + 1 : 0;
         if (quickRestarts >= MAX_QUICK_RESTARTS) {
@@ -206,7 +267,14 @@ public class BypassVpnService extends VpnService {
     public void onDestroy() {
         main.removeCallbacksAndMessages(null);
         unregisterNetwork();
-        worker.execute(this::releaseEngines);
+        worker.execute(() -> {
+            releaseEngines();
+            if (playbackSession != null) {
+                playbackSession.finish("vpn_error");
+                playbackSession.restored.countDown();
+                playbackSession = null;
+            }
+        });
         worker.shutdown();
         super.onDestroy();
     }
@@ -220,11 +288,16 @@ public class BypassVpnService extends VpnService {
             ConnectivityManager manager = getSystemService(ConnectivityManager.class);
             Network active = NetKind.physical(this);
             String kind = NetKind.current(this);
+            boolean youtubeOnly = Data.YOUTUBE_UDP_PROFILE.equals(name);
+            if (tun != null && youtubeOnly != youtubeOnlyProfile) {
+                closeTunnel();
+            }
+            youtubeOnlyProfile = youtubeOnly;
             startDns(manager, active);
             startCiadpi(name, kind);
             lastEngineStart = System.currentTimeMillis();
             network = active;
-            enginePort = port;
+            enginePort = youtubeOnly ? 0 : port;
             boolean ipv6 = hasGlobalIpv6(manager, active);
             if (tun != null && ipv6 != tunHasIpv6) {
                 // другой набор адресов требует нового интерфейса
@@ -254,11 +327,91 @@ public class BypassVpnService extends VpnService {
         }
     }
 
+    private void beginPlayback(YoutubePlaybackRequest request) {
+        if (request.status != null) {
+            request.restored.countDown();
+            if (tun == null) {
+                stop(null);
+            }
+            return;
+        }
+        if (playbackSession != null) {
+            request.finish("vpn_error");
+            request.restored.countDown();
+            return;
+        }
+        restoreAfterPlayback = tun != null;
+        playbackSession = request;
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            Network active = request.network;
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(active);
+            if (!NetKind.isPhysical(capabilities)) {
+                Log.i(TAG, "Playback physical network unavailable at start: " + active);
+                request.finish("network_changed");
+                restorePlayback(request);
+                return;
+            }
+            closeTunnel();
+            registerNetwork();
+            manager.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(), playbackNetworkCallback);
+            playbackNetworkCallbackRegistered = true;
+            startDns(manager, active);
+            int ttl = BypassSettings.fakeTtl(this, NetKind.of(capabilities));
+            startCiadpi(Data.vpnArgs(this, request.profile, ttl, ttl > 0, false), active);
+            network = active;
+            enginePort = 0;
+            tunHasIpv6 = hasGlobalIpv6(manager, active);
+            tun = establish(tunHasIpv6, true);
+            setUnderlyingNetworks(new Network[]{active});
+            writeTunnelConfig(tunHasIpv6);
+            if (!TunBridge.TProxyStartService(tunnelConfig().getPath(), tun.getFd())) {
+                throw new IOException("Playback tunnel failed");
+            }
+            request.ready = true;
+            if (request.youtubeUdpOnly) {
+                android.util.Log.i(TAG, "YouTube-only UDP VPN ready");
+                main.postDelayed(() -> endPlayback(request), 120_000);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Cannot start playback VPN", e);
+            request.finish("vpn_error");
+            restorePlayback(request);
+        }
+    }
+
+    void endPlayback(YoutubePlaybackRequest request) {
+        runOnWorker(() -> restorePlayback(request));
+    }
+
+    private void restorePlayback(YoutubePlaybackRequest request) {
+        if (playbackSession != request) {
+            request.restored.countDown();
+            return;
+        }
+        playbackSession = null;
+        if (udpExperiment == request) {
+            udpExperiment = null;
+        }
+        releaseEngines();
+        if (restoreAfterPlayback) {
+            start(Data.strategyFor(this, NetKind.current(this)));
+            request.restoreFailed = tun == null;
+        } else {
+            stop(null);
+        }
+        request.restored.countDown();
+    }
+
     private void startDns(ConnectivityManager manager, Network active) throws IOException {
         if (dns == null) {
             dns = new DnsForwarder();
             dnsPort = dns.start();
         }
+        dns.bindUpstreamNetwork(playbackSession == null ? null : active);
         boolean changedNetwork = active == null || !active.equals(network);
         if (changedNetwork) {
             dns.onNetworkChanged();
@@ -311,6 +464,11 @@ public class BypassVpnService extends VpnService {
         main.removeCallbacksAndMessages(null);
         unregisterNetwork();
         releaseEngines();
+        if (playbackSession != null) {
+            playbackSession.finish("cancelled");
+            playbackSession.restored.countDown();
+            playbackSession = null;
+        }
         strategy = null;
         network = null;
         AppState.set(AppState.Phase.OFF, null, error);
@@ -319,6 +477,10 @@ public class BypassVpnService extends VpnService {
     }
 
     private void releaseEngines() {
+        if (playbackNetworkCallbackRegistered) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(playbackNetworkCallback);
+            playbackNetworkCallbackRegistered = false;
+        }
         enginePort = 0;
         closeTunnel();
         stopCiadpi();
@@ -355,13 +517,24 @@ public class BypassVpnService extends VpnService {
     }
 
     private void startCiadpi(String name, String kind) throws IOException {
+        startCiadpi(Data.vpnArgs(this, kind, name), null);
+    }
+
+    private void startCiadpi(List<String> args, Network physical) throws IOException {
         stopCiadpi();
         // порт не меняется при смене стратегии: hev-socks5-tunnel продолжает работать с тем же
         if (port == 0) {
             port = freePort();
         }
-        Process process = new ProcessBuilder(Data.ciadpiCommand(this, port, dnsPort, Data.vpnArgs(this, kind, name)))
-                .redirectErrorStream(true).start();
+        ProcessBuilder command = new ProcessBuilder(Data.ciadpiCommand(this, port, dnsPort, args))
+                .redirectErrorStream(true);
+        if (physical != null) {
+            command.environment().put("ZAPRET_CAP_PHYSICAL_NETWORK", Long.toUnsignedString(physical.getNetworkHandle()));
+        }
+        if (youtubeOnlyProfile || (playbackSession != null && playbackSession.youtubeUdpOnly)) {
+            command.environment().put("ZAPRET_CAP_UDP_ONLY", "1");
+        }
+        Process process = command.start();
         ciadpi = process;
         StringBuffer output = new StringBuffer();
         watchCiadpi(process, output);
@@ -432,6 +605,10 @@ public class BypassVpnService extends VpnService {
     }
 
     private ParcelFileDescriptor establish(boolean ipv6) throws Exception {
+        return establish(ipv6, false);
+    }
+
+    private ParcelFileDescriptor establish(boolean ipv6, boolean includePlayer) throws Exception {
         Builder builder = new Builder()
                 .setSession(getString(R.string.app_name))
                 .setMtu(TUN_MTU)
@@ -440,8 +617,18 @@ public class BypassVpnService extends VpnService {
         if (ipv6) {
             builder.addAddress(TUN_IPV6, 128).addRoute("::", 0);
         }
-        builder.addDnsServer(TUN_DNS)
-                .addDisallowedApplication(getPackageName());
+        builder.addDnsServer(TUN_DNS);
+        if (includePlayer) {
+            builder.addAllowedApplication(YOUTUBE_PACKAGE);
+        } else if (youtubeOnlyProfile) {
+            boolean youtube = allowInstalledApp(builder, YOUTUBE_PACKAGE);
+            boolean music = allowInstalledApp(builder, YOUTUBE_MUSIC_PACKAGE);
+            if (!youtube && !music) {
+                throw new IOException(getString(R.string.youtube_apps_missing));
+            }
+        } else {
+            builder.addDisallowedApplication(getPackageName());
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false);
         }
@@ -450,6 +637,15 @@ public class BypassVpnService extends VpnService {
             throw new IOException(getString(R.string.error_vpn_denied));
         }
         return descriptor;
+    }
+
+    private static boolean allowInstalledApp(Builder builder, String packageName) {
+        try {
+            builder.addAllowedApplication(packageName);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
     }
 
     private File tunnelConfig() {

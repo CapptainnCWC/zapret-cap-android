@@ -4,6 +4,11 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -645,6 +650,119 @@ public final class TgProxyUnit {
         pool.shutdownNow();
     }
 
+    private static void probeLoopback() throws Exception {
+        ExecutorService responder = Executors.newSingleThreadExecutor();
+        byte[] key = new byte[16];
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             MtprotoProbe probe = new MtprotoProbe()) {
+            java.util.concurrent.Future<?> reply = responder.submit(() -> {
+                for (int dc : new int[]{2, -2}) {
+                    try (Socket socket = server.accept()) {
+                        socket.setSoTimeout(3000);
+                        DataInputStream in = new DataInputStream(socket.getInputStream());
+                        byte[] init = new byte[64];
+                        in.readFully(init);
+                        Mtproto.Handshake handshake = Mtproto.tryHandshake(init, key);
+                        check(handshake != null, "приветствие с ключом прокси");
+                        eq(2, handshake.dc);
+                        eq(dc < 0, handshake.media);
+                        Mtproto.CryptoCtx crypto = Mtproto.buildCryptoCtx(handshake.prekeyAndIv, key, init);
+                        for (int request = 0; request < 2; request++) {
+                            byte[] frame = new byte[44];
+                            in.readFully(frame);
+                            ByteBuffer msg = ByteBuffer.wrap(crypto.cltDec.update(frame)).order(ByteOrder.LITTLE_ENDIAN);
+                            eq(40, msg.getInt(0));
+                            eq(0xbe7e8ef1, msg.getInt(24));
+                            byte[] nonce = Arrays.copyOfRange(msg.array(), 28, 44);
+                            ByteBuffer response = ByteBuffer.allocate(60).order(ByteOrder.LITTLE_ENDIAN);
+                            response.putInt(56).putLong(0).putLong(1).putInt(36).putInt(0x05162463).put(nonce);
+                            socket.getOutputStream().write(crypto.cltEnc.update(response.array()));
+                        }
+                    }
+                }
+                return null;
+            });
+            probe.check(server.getLocalPort(), key, 2);
+            probe.check(server.getLocalPort(), key, -2);
+            reply.get(3, TimeUnit.SECONDS);
+        } finally {
+            responder.shutdownNow();
+        }
+    }
+
+    private static void splitProxyLoopback() throws Exception {
+        int[] routes = {2, 4, -2, -4};
+        List<ServerSocket> servers = new ArrayList<>();
+        List<java.util.concurrent.Future<?>> replies = new ArrayList<>();
+        java.util.Map<Integer, Integer> ports = new java.util.LinkedHashMap<>();
+        ExecutorService responders = Executors.newFixedThreadPool(routes.length);
+        ProxyConfig config = new ProxyConfig();
+        config.dcRedirects.clear();
+        config.fallbackCfproxy = false;
+        byte[] secret = ProxyConfig.fromHex(config.secret);
+        try (MtprotoProbe probe = new MtprotoProbe()) {
+            for (int route : routes) {
+                ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+                servers.add(server);
+                ports.put(route, server.getLocalPort());
+                replies.add(responders.submit(() -> {
+                    replyThroughSocks(server, route);
+                    return null;
+                }));
+            }
+            TgWsProxy proxy = new TgWsProxy(config.forProfileTest(0, ports, config.secret));
+            try {
+                proxy.start();
+                for (int route : routes) {
+                    probe.check(proxy.localPort(), secret, route);
+                }
+                for (java.util.concurrent.Future<?> reply : replies) {
+                    reply.get(3, TimeUnit.SECONDS);
+                }
+            } finally {
+                proxy.stop();
+            }
+        } finally {
+            for (ServerSocket server : servers) {
+                server.close();
+            }
+            responders.shutdownNow();
+        }
+    }
+
+    private static void replyThroughSocks(ServerSocket server, int route) throws IOException {
+        try (Socket socket = server.accept()) {
+            socket.setSoTimeout(3000);
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            byte[] clientHello = new byte[3];
+            in.readFully(clientHello);
+            check(Arrays.equals(new byte[]{5, 1, 0}, clientHello), "запрос SOCKS");
+            socket.getOutputStream().write(new byte[]{5, 0});
+            byte[] connect = new byte[10];
+            in.readFully(connect);
+            eq(1, (int) connect[3]);
+            eq(Mtproto.DC_DEFAULT_IPS.get(Math.abs(route)),
+                    InetAddress.getByAddress(Arrays.copyOfRange(connect, 4, 8)).getHostAddress());
+            socket.getOutputStream().write(new byte[]{5, 0, 0, 1, 0, 0, 0, 0, 0, 0});
+            byte[] init = new byte[64];
+            in.readFully(init);
+            byte[] keyIv = Arrays.copyOfRange(init, 8, 56);
+            Mtproto.AesCtr read = new Mtproto.AesCtr(Arrays.copyOf(keyIv, 32), Arrays.copyOfRange(keyIv, 32, 48));
+            byte[] reverse = Mtproto.reversed(keyIv);
+            Mtproto.AesCtr write = new Mtproto.AesCtr(Arrays.copyOf(reverse, 32), Arrays.copyOfRange(reverse, 32, 48));
+            eq(route, (int) ByteBuffer.wrap(read.update(init)).order(ByteOrder.LITTLE_ENDIAN).getShort(60));
+            for (int request = 0; request < 2; request++) {
+                byte[] frame = new byte[44];
+                in.readFully(frame);
+                byte[] decoded = read.update(frame);
+                byte[] nonce = Arrays.copyOfRange(decoded, 28, 44);
+                ByteBuffer response = ByteBuffer.allocate(60).order(ByteOrder.LITTLE_ENDIAN);
+                response.putInt(56).putLong(0).putLong(1).putInt(36).putInt(0x05162463).put(nonce);
+                socket.getOutputStream().write(write.update(response.array()));
+            }
+        }
+    }
+
     public static void main(String[] args) {
         System.out.println("== разделение пакетов");
         splitterTests();
@@ -654,6 +772,32 @@ public final class TgProxyUnit {
         mtprotoTests();
         System.out.println("== настройки и домены");
         configTests();
+        System.out.println("== повторы Cloudflare Worker");
+        test("пауза общая для пула и новых подключений, HTTP 403 её не включает", () -> {
+            String host = "worker.example";
+            ProxyConfig config = new ProxyConfig();
+            config.cfproxyWorkerDomains.add(host);
+            Pools.CfWorkerPool pool = new TgWsProxy(config).workerPool();
+            try {
+                Pools.WorkerKey key = new Pools.WorkerKey(2, "192.0.2.1", false);
+                pool.reportFailure(host, new RawWebSocket.HandshakeError(403, "Forbidden"), 2);
+                eq(Collections.singletonList(host), pool.availableDomains(2));
+                check(pool.canRefill(key), "403 не отменяет пополнение");
+                pool.reportFailure(host, new IOException("timeout"), 2);
+                eq(Collections.emptyList(), pool.availableDomains(2));
+                eq(Collections.singletonList(host), pool.availableDomains(-2));
+                pool.reportFailure(host, new RawWebSocket.HandshakeError(502, "Bad Gateway"), 2);
+                eq(Collections.emptyList(), pool.availableDomains(-2));
+                check(!pool.canRefill(key), "пул ждёт окончания паузы");
+                check(pool.connectOne(4, "192.0.2.1", 1, false) == null, "другой дата-центр использует ту же паузу");
+            } finally {
+                pool.close();
+            }
+        });
+        if (Arrays.asList(args).contains("--probe-loopback")) {
+            test("проба MTProto получает по два ответа для обычного и медиа-маршрута", TgProxyUnit::probeLoopback);
+            test("четыре маршрута прокси используют четыре порта SOCKS", TgProxyUnit::splitProxyLoopback);
+        }
         System.out.println("== логика HTTP/2");
         h2Tests();
         System.out.println();

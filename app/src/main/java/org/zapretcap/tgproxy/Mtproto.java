@@ -152,6 +152,10 @@ final class Mtproto {
     }
 
     static byte[] generateRelayInit(byte[] protoTag, int dcIdx) {
+        return generateInit(protoTag, dcIdx, null);
+    }
+
+    static byte[] generateInit(byte[] protoTag, int dcIdx, byte[] secret) {
         byte[] rnd = new byte[HANDSHAKE_LEN];
         do {
             RANDOM.nextBytes(rnd);
@@ -159,7 +163,7 @@ final class Mtproto {
 
         byte[] key = Arrays.copyOfRange(rnd, SKIP_LEN, SKIP_LEN + PREKEY_LEN);
         byte[] iv = Arrays.copyOfRange(rnd, SKIP_LEN + PREKEY_LEN, SKIP_LEN + PREKEY_LEN + IV_LEN);
-        byte[] encrypted = new AesCtr(key, iv).update(rnd);
+        byte[] encrypted = new AesCtr(secret == null ? key : sha256(key, secret), iv).update(rnd);
 
         byte[] tail = new byte[8];
         System.arraycopy(protoTag, 0, tail, 0, 4);
@@ -177,7 +181,7 @@ final class Mtproto {
         return result;
     }
 
-    private static byte[] reversed(byte[] data) {
+    static byte[] reversed(byte[] data) {
         byte[] out = new byte[data.length];
         for (int i = 0; i < data.length; i++) {
             out[i] = data[data.length - 1 - i];

@@ -1,6 +1,7 @@
 package org.zapretcap.app;
 
 import android.util.Log;
+import android.net.Network;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -72,6 +73,7 @@ final class DnsForwarder {
     private volatile Map<String, List<InetAddress>> hosts = Collections.emptyMap();
     /** Кто ответил адресами последним. С него начинаем: в белом списке иначе каждый запрос ждал бы недоступный DoH. */
     private volatile Upstream preferred;
+    private volatile Network physicalNetwork;
     private volatile boolean running;
     private DatagramSocket socket;
 
@@ -118,6 +120,10 @@ final class DnsForwarder {
      */
     void setHosts(Map<String, List<InetAddress>> entries) {
         hosts = entries;
+    }
+
+    void bindUpstreamNetwork(Network network) {
+        physicalNetwork = network;
     }
 
     void setNetworkServers(List<InetAddress> servers) {
@@ -292,9 +298,13 @@ final class DnsForwarder {
         }
     }
 
-    private static byte[] askUdp(InetAddress server, byte[] query, int timeoutMs) throws IOException {
+    private byte[] askUdp(InetAddress server, byte[] query, int timeoutMs) throws IOException {
         long deadline = System.currentTimeMillis() + timeoutMs;
         try (DatagramSocket upstream = new DatagramSocket()) {
+            Network network = physicalNetwork;
+            if (network != null) {
+                network.bindSocket(upstream);
+            }
             upstream.connect(server, 53);
             upstream.send(new DatagramPacket(query, query.length));
             byte[] buffer = new byte[MAX_PACKET];
@@ -319,7 +329,7 @@ final class DnsForwarder {
     }
 
     /** DoH по адресу, а не по имени: иначе для него самого понадобился бы DNS. */
-    private static byte[] askDoh(String url, byte[] query, int timeoutMs) throws IOException {
+    private byte[] askDoh(String url, byte[] query, int timeoutMs) throws IOException {
         if (!DOH_SLOTS.tryAcquire()) {
             return null;
         }
@@ -330,8 +340,11 @@ final class DnsForwarder {
         }
     }
 
-    private static byte[] requestDoh(String url, byte[] query, int timeoutMs) throws IOException {
-        HttpsURLConnection connection = (HttpsURLConnection) new URL(url).openConnection();
+    private byte[] requestDoh(String url, byte[] query, int timeoutMs) throws IOException {
+        Network network = physicalNetwork;
+        URL target = new URL(url);
+        HttpsURLConnection connection = (HttpsURLConnection) (network == null
+                ? target.openConnection() : network.openConnection(target));
         connection.setConnectTimeout(timeoutMs);
         connection.setReadTimeout(timeoutMs);
         connection.setDoOutput(true);

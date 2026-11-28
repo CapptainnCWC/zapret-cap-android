@@ -954,6 +954,11 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
         int s5e = 0;
         switch (r->cmd) {
             case S_CMD_CONN:
+                if (getenv("ZAPRET_CAP_UDP_ONLY")) {
+                    fprintf(stderr, "YouTube UDP experiment: TCP rejected\n");
+                    s5e = -S_ER_CMD;
+                    break;
+                }
                 s5e = s5_get_addr(buff->data, n, &dst, SOCK_STREAM);
                 if (s5e >= 0) {
                     error = connect_hook(pool, val, &dst, &on_connect);

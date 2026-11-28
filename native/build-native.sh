@@ -36,7 +36,7 @@ build_ciadpi()
 	# shellcheck disable=SC2086
 	$CC $OPT_FLAGS "$PREFIX_MAP" $CPU -std=gnu99 -D_GNU_SOURCE -D_DEFAULT_SOURCE -I"$src" -Wno-everything \
 		"$src"/packets.c "$src"/main.c "$src"/conev.c "$src"/proxy.c "$src"/desync.c "$src"/mpool.c "$src"/extend.c \
-		$LD_FLAGS -o "$OUT/$ABI/libciadpi.so"
+		$LD_FLAGS -landroid -o "$OUT/$ABI/libciadpi.so"
 }
 
 # ndk-build не работает, если в пути к проекту есть пробел (например, диск «ssd 500»).

@@ -1,0 +1,2 @@
+-j %LISTS%/vpn-ipset-exclude.txt
+-K u -V 443 -a 6 -t 64 -l %FAKE%/quic_initial_www_google_com.bin

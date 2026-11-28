@@ -11,6 +11,8 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
 
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
@@ -28,22 +30,41 @@ public final class Dialer {
      */
     static final int VIA_ENGINE_TIMEOUT_MS = 5000;
 
-    private static volatile int socksPort;
+    private static volatile Routes routes = new Routes(0, Collections.emptyMap());
+
+    private static final class Routes {
+        final int fallback;
+        final Map<Integer, Integer> ports;
+
+        Routes(int fallback, Map<Integer, Integer> ports) {
+            this.fallback = fallback;
+            this.ports = new HashMap<>(ports);
+        }
+    }
 
     private Dialer() {
     }
 
     /** Порт SOCKS5 движка режима VPN, 0 - соединяться напрямую. */
     public static void setSocksPort(int port) {
-        socksPort = port;
+        setSocksPorts(port, Collections.emptyMap());
     }
 
-    public static int socksPort() {
-        return socksPort;
+    public static void setSocksPorts(int fallback, Map<Integer, Integer> ports) {
+        routes = new Routes(fallback, ports);
+    }
+
+    static boolean hasRoute(int dcRoute) {
+        return routes.ports.containsKey(dcRoute);
+    }
+
+    static int socksPort(int dcRoute) {
+        Routes current = routes;
+        return current.ports.getOrDefault(dcRoute, current.fallback);
     }
 
     static Socket tcp(String host, int port, int timeoutMs) throws IOException {
-        return tcp(host, port, timeoutMs, socksPort);
+        return tcp(host, port, timeoutMs, socksPort(0));
     }
 
     public static Socket tcp(String host, int port, int timeoutMs, int socks) throws IOException {

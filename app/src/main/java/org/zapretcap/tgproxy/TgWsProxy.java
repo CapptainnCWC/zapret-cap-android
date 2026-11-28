@@ -118,11 +118,13 @@ public final class TgWsProxy {
         if (config.cfproxyUserDomains.isEmpty()) {
             cfDomains.update(CfDomains.defaults());
             // обновление списка не должно задерживать первое подключение клиента
-            scheduler.scheduleWithFixedDelay(cfDomains::refresh, 0, 1, TimeUnit.HOURS);
+            if (!config.testingProfile()) {
+                scheduler.scheduleWithFixedDelay(cfDomains::refresh, 0, 1, TimeUnit.HOURS);
+            }
         } else {
             cfDomains.update(config.cfproxyUserDomains);
         }
-        ProxyLog.i("Прокси слушает " + config.host + ":" + config.port);
+        ProxyLog.i("Прокси слушает " + config.host + ":" + localPort());
         for (Integer dc : config.dcRedirects.keySet()) {
             ProxyLog.i("  DC" + dc + ": " + config.dcRedirects.get(dc));
         }
@@ -136,6 +138,10 @@ public final class TgWsProxy {
         executor.execute(this::acceptLoop);
     }
 
+    public int localPort() {
+        return server.getLocalPort();
+    }
+
     private static void safely(Runnable task) {
         try {
             task.run();
@@ -147,23 +153,30 @@ public final class TgWsProxy {
 
     private ServerSocket bind() throws IOException {
         ServerSocket socket = new ServerSocket();
-        socket.setReuseAddress(true);
-        socket.bind(new InetSocketAddress(config.host, config.port), 128);
-        return socket;
+        try {
+            socket.setReuseAddress(true);
+            socket.bind(new InetSocketAddress(config.host, config.port), 128);
+            return socket;
+        } catch (IOException | RuntimeException e) {
+            Dialer.closeQuietly(socket);
+            throw e;
+        }
     }
 
     private void acceptLoop() {
         while (!stopping) {
             try {
                 Socket client = server.accept();
-                if (stopping) {
-                    client.close();
-                    return;
+                synchronized (clients) {
+                    if (stopping) {
+                        client.close();
+                        return;
+                    }
+                    clients.add(client);
+                    executor.execute(() -> handleClient(client));
                 }
-                clients.add(client);
-                executor.execute(() -> handleClient(client));
             } catch (IOException e) {
-                if (stopping) {
+                if (stopping || config.port == 0) {
                     return;
                 }
                 // Android может закрыть сокет при смене сети: порт нужно занять заново
@@ -226,7 +239,7 @@ public final class TgWsProxy {
             }
             ProxyLog.i("[" + label + "] DC" + dc + (media ? " media" : "") + " -> WebSocket");
             stats.connectionsWs.incrementAndGet();
-            pooled.ws.send(relayInit);
+            pooled.ws.sendInitial(relayInit);
             bridge.bridgeWs(client, in, out, pooled.ws, label, ctx, dc, media, splitter, new Bridge.Watch(pooled.suspect()) {
                 @Override
                 void replied() {

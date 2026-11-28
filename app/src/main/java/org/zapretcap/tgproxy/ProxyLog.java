@@ -24,11 +24,11 @@ public final class ProxyLog {
         sink = newSink;
     }
 
-    static void i(String message) {
+    public static void i(String message) {
         write("I", message);
     }
 
-    static void w(String message) {
+    public static void w(String message) {
         write("W", message);
     }
 

@@ -5,6 +5,7 @@ app/build/
 native/build/
 native/third_party/hev-socks5-tunnel/obj/
 dist/
+/reports/
 
 # у каждого свои
 local.properties

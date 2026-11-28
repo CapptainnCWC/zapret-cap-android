@@ -3,6 +3,7 @@ package org.zapretcap.app;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.util.AtomicFile;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 
@@ -17,10 +18,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 /** Стратегии, списки и фейки: лежат в assets, движкам нужны как обычные файлы. */
 final class Data {
+    static final String YOUTUBE_UDP_PROFILE = "YouTube только UDP";
     static final String EXT_VPN = ".vpn";
+    private static final String PROFILE_LABEL = "# Название: ";
     private static final String[] DIRS = {"strategies", "lists", "fake"};
     /** TTL фейков в конфигах. Если подбор нашёл значение лучше, оно хранится отдельно для каждого конфига. */
     static final String FAKE_TTL = "8";
@@ -168,7 +172,20 @@ final class Data {
                 names.add(file.substring(0, file.length() - EXT_VPN.length()));
             }
         }
+        names.addAll(generatedStrategies(context, "auto-"));
         Collections.sort(names, Data::compareNatural);
+        return names;
+    }
+
+    static List<String> generatedStrategies(Context context, String prefix) {
+        List<String> names = new ArrayList<>();
+        File[] generated = generatedDir(context).listFiles(
+                (dir, name) -> name.startsWith(prefix) && name.endsWith(EXT_VPN));
+        if (generated != null) {
+            for (File file : generated) {
+                names.add(file.getName().substring(0, file.getName().length() - EXT_VPN.length()));
+            }
+        }
         return names;
     }
 
@@ -267,18 +284,29 @@ final class Data {
     /** Аргументы ciadpi с TTL, который выбрал человек, а если не выбрал - который подобрала проверка конфигов. */
     static List<String> vpnArgs(Context context, String kind, String strategy) throws IOException {
         int chosen = BypassSettings.fakeTtl(context, kind);
-        if (chosen > 0) {
-            return vpnArgs(context, strategy, chosen, true);
-        }
-        SharedPreferences prefs = BypassVpnService.prefs(context);
-        int ttl = 0;
-        for (String scope : NetKind.scopes(context, kind)) {
-            if (prefs.contains(ttlKey(scope, strategy))) {
-                ttl = prefs.getInt(ttlKey(scope, strategy), 0);
-                break;
+        return vpnArgs(context, strategy, chosen > 0 ? chosen : savedTtl(context, kind, strategy), chosen > 0);
+    }
+
+    static List<String> vpnResolvedRules(Context context, String kind, String strategy) throws IOException {
+        int chosen = BypassSettings.fakeTtl(context, kind);
+        int ttl = chosen > 0 ? chosen : savedTtl(context, kind, strategy);
+        List<String> rules = vpnRules(context, strategy);
+        if (ttl > 0) {
+            for (int i = 0; i < rules.size(); i++) {
+                rules.set(i, String.join(" ", ruleTokens(rules.get(i), ttl, chosen > 0)));
             }
         }
-        return vpnArgs(context, strategy, ttl, false);
+        return rules;
+    }
+
+    private static int savedTtl(Context context, String kind, String strategy) {
+        SharedPreferences prefs = BypassVpnService.prefs(context);
+        for (String scope : NetKind.scopes(context, kind)) {
+            if (prefs.contains(ttlKey(scope, strategy))) {
+                return prefs.getInt(ttlKey(scope, strategy), 0);
+            }
+        }
+        return 0;
     }
 
     static List<String> vpnArgs(Context context, String strategy, int ttl) throws IOException {
@@ -299,14 +327,12 @@ final class Data {
     /** @param anyIpset группы IPSet ловят любой адрес, как в режиме any: для проверки фризов на адресах хостингов */
     static List<String> vpnArgs(Context context, String strategy, int ttl, boolean everyFake, boolean anyIpset)
             throws IOException {
-        File dir = dir(context);
-        File file = new File(new File(dir, "strategies"), strategy + EXT_VPN);
-        String lists = new File(dir, "lists").getPath();
-        String fake = new File(dir, "fake").getPath();
-        List<String> args = new ArrayList<>();
-        boolean first = true;
-        // Побеждает первая подходящая группа. Домен из «Не трогать» обязан идти без изменений в любом конфиге,
-        // поэтому исключения проверяются раньше всех остальных групп с доменами.
+        return vpnArgs(context, vpnRules(context, strategy), ttl, everyFake, anyIpset);
+    }
+
+    static List<String> vpnRules(Context context, String strategy) throws IOException {
+        File saved = generatedFile(context, strategy);
+        File file = saved == null ? new File(new File(dir(context), "strategies"), strategy + EXT_VPN) : saved;
         List<String> lines = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 new java.io.FileInputStream(file), StandardCharsets.UTF_8))) {
@@ -318,28 +344,104 @@ final class Data {
                 }
             }
         }
-        // Пуш-уведомления (FCM, порты 5228-5230) идут мимо обхода в любом конфиге: они не заблокированы,
-        // а обманка, дошедшая до близкого сервера Google, рвёт постоянное соединение, и уведомления не приходят
+        return lines;
+    }
+
+    private static File generatedDir(Context context) {
+        return new File(context.getFilesDir(), "generated-strategies");
+    }
+
+    static File generatedFile(Context context, String name) {
+        return name != null && name.matches("(?:tg-)?auto-[a-f0-9-]{36}")
+                ? new File(generatedDir(context), name + EXT_VPN) : null;
+    }
+
+    static boolean validProfileLabel(String label) {
+        if (label.isEmpty() || label.length() > 60 || label.equals(".") || label.equals("..")) {
+            return false;
+        }
+        for (int i = 0; i < label.length(); i++) {
+            char ch = label.charAt(i);
+            if (Character.isISOControl(ch) || "<>:\"/\\|?*".indexOf(ch) >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String strategyLabel(Context context, String name) {
+        File file = generatedFile(context, name);
+        if (file != null) {
+            try {
+                String header = readFirstLine(file);
+                if (header != null && header.startsWith(PROFILE_LABEL)) {
+                    String label = header.substring(PROFILE_LABEL.length());
+                    if (validProfileLabel(label)) {
+                        return label;
+                    }
+                }
+            } catch (IOException ignored) {
+                // The ID remains usable if the title could not be read.
+            }
+        }
+        return name;
+    }
+
+    static String saveGenerated(Context context, String label, String profile) throws IOException {
+        return saveGenerated(context, label, profile, "auto-");
+    }
+
+    static String saveTelegramProfile(Context context, String label, String profile) throws IOException {
+        return saveGenerated(context, label, profile, "tg-auto-");
+    }
+
+    private static String saveGenerated(Context context, String label, String profile, String prefix) throws IOException {
+        if (!validProfileLabel(label)) {
+            throw new IOException(context.getString(R.string.profile_name_invalid));
+        }
+        byte[] data = (PROFILE_LABEL + label + "\n" + profile).getBytes(StandardCharsets.UTF_8);
+        String name = prefix + UUID.nameUUIDFromBytes(data);
+        File directory = generatedDir(context);
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            throw new IOException("mkdir " + directory);
+        }
+        AtomicFile file = new AtomicFile(new File(directory, name + EXT_VPN));
+        FileOutputStream output = file.startWrite();
+        try {
+            output.write(data);
+            file.finishWrite(output);
+        } catch (IOException e) {
+            file.failWrite(output);
+            throw e;
+        }
+        return name;
+    }
+
+    static List<String> vpnArgs(Context context, List<String> lines, int ttl, boolean everyFake, boolean anyIpset) {
+        File dir = dir(context);
+        String lists = new File(dir, "lists").getPath();
+        String fake = new File(dir, "fake").getPath();
+        List<String> args = new ArrayList<>();
+        // Порты FCM и исключения доменов идут перед любыми действиями стратегии.
         args.add("-V");
         args.add(PUSH_PORTS);
-        first = false;
         for (String line : excludeFirst(lines)) {
-            if (!first) {
-                args.add("-An");
-            }
-            first = false;
-            String previous = "";
-            List<String> tokens = new ArrayList<>();
-            for (String token : line.split("\\s+")) {
-                // -t 64 у фейков UDP намеренно обычный, менять нужно только малый TTL
-                boolean fakeTtl = ttl > 0 && previous.equals("-t")
-                        && (everyFake ? isSmallTtl(token) : token.equals(FAKE_TTL));
-                tokens.add(fakeTtl ? Integer.toString(ttl) : token);
-                previous = token;
-            }
-            args.addAll(BypassSettings.substitute(context, tokens, lists, fake, anyIpset));
+            args.add("-An");
+            args.addAll(BypassSettings.substitute(context, ruleTokens(line, ttl, everyFake), lists, fake, anyIpset));
         }
         return args;
+    }
+
+    private static List<String> ruleTokens(String line, int ttl, boolean everyFake) {
+        String previous = "";
+        List<String> tokens = new ArrayList<>();
+        for (String token : line.split("\\s+")) {
+            boolean fakeTtl = ttl > 0 && previous.equals("-t")
+                    && (everyFake ? isSmallTtl(token) : token.equals(FAKE_TTL));
+            tokens.add(fakeTtl ? Integer.toString(ttl) : token);
+            previous = token;
+        }
+        return tokens;
     }
 
     /** TTL фейка, который не должен дойти до сайта. Обычный TTL у фейков UDP (64) сюда не входит. */

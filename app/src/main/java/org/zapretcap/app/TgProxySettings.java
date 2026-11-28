@@ -72,11 +72,12 @@ final class TgProxySettings {
         } catch (java.io.IOException e) {
             // останется только «без обхода»
         }
+        names.addAll(Data.generatedStrategies(context, "tg-auto-"));
         return names;
     }
 
     static String strategyLabel(Context context, String name) {
-        return name.isEmpty() ? context.getString(R.string.tg_strategy_direct) : name;
+        return name.isEmpty() ? context.getString(R.string.tg_strategy_direct) : Data.strategyLabel(context, name);
     }
 
     static List<String> dcLines(String text) {

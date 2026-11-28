@@ -32,7 +32,7 @@ final class H2OkHttpTransport implements CfH2Pool.Transport {
     private final ProxySelector viaDialer = new ProxySelector() {
         @Override
         public List<Proxy> select(URI uri) {
-            int port = Dialer.socksPort();
+            int port = config.socksPort(-lane.dc);
             if (port <= 0 || direct) {
                 return Collections.singletonList(Proxy.NO_PROXY);
             }
@@ -46,11 +46,13 @@ final class H2OkHttpTransport implements CfH2Pool.Transport {
     };
 
     private volatile boolean direct;
+    private final ProxyConfig config;
     private final String url;
     private final CfH2Pool.Lane lane;
     private final OkHttpClient client;
 
-    H2OkHttpTransport(String host, CfH2Pool.Lane lane) {
+    H2OkHttpTransport(String host, CfH2Pool.Lane lane, ProxyConfig config) {
+        this.config = config;
         this.url = "https://" + host + "/api";
         this.lane = lane;
         this.client = new OkHttpClient.Builder()
@@ -92,7 +94,7 @@ final class H2OkHttpTransport implements CfH2Pool.Transport {
 
     @Override
     public void preflight() throws IOException {
-        if (Dialer.socksPort() > 0) {
+        if (config.socksPort(-lane.dc) > 0) {
             OkHttpClient viaEngine = client.newBuilder()
                     .connectTimeout(Dialer.VIA_ENGINE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                     .readTimeout(Dialer.VIA_ENGINE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -101,6 +103,9 @@ final class H2OkHttpTransport implements CfH2Pool.Transport {
                 checkDomain(viaEngine);
                 return;
             } catch (IOException e) {
+                if (config.strictRoute(-lane.dc)) {
+                    throw e;
+                }
                 // повторов в OkHttp нет намеренно, иначе он отправил бы пакет дважды, поэтому переключаемся здесь
                 ProxyLog.d("H2 через движок не удалось, линия пойдёт напрямую: " + e);
                 direct = true;

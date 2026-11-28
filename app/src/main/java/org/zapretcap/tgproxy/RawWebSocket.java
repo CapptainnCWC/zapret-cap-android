@@ -4,6 +4,7 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
@@ -13,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /** Минимальный клиент WebSocket: нужно самому выбирать IP, SNI и заголовок Host. */
@@ -60,8 +62,13 @@ final class RawWebSocket implements Closeable {
      */
     static RawWebSocket connect(ProxyConfig config, String host, String domain, int timeoutMs, String path,
                                 String sni, boolean secure) throws IOException {
-        int socks = Dialer.socksPort();
-        if (socks <= 0) {
+        return connect(config, host, domain, timeoutMs, path, sni, secure, 0);
+    }
+
+    static RawWebSocket connect(ProxyConfig config, String host, String domain, int timeoutMs, String path,
+                                String sni, boolean secure, int dcRoute) throws IOException {
+        int socks = config.socksPort(dcRoute);
+        if (socks <= 0 || config.strictRoute(dcRoute)) {
             return open(config, host, domain, timeoutMs, path, sni, secure, 0);
         }
         try {
@@ -98,7 +105,8 @@ final class RawWebSocket implements Closeable {
             output.write(request.getBytes(StandardCharsets.US_ASCII));
             output.flush();
 
-            BufferedInputStream buffered = new BufferedInputStream(socket.getInputStream(), 64 * 1024);
+            UpgradeInput upgrade = new UpgradeInput(socket, timeoutMs);
+            BufferedInputStream buffered = new BufferedInputStream(upgrade, 64 * 1024);
             String first = readLine(buffered);
             if (first == null || first.isEmpty()) {
                 throw new HandshakeError(0, "empty response");
@@ -117,6 +125,7 @@ final class RawWebSocket implements Closeable {
             if (status != 101) {
                 throw new HandshakeError(status, first);
             }
+            upgrade.complete();
             socket.setSoTimeout(0);
             return new RawWebSocket(plain, socket, new PushbackInputStream(buffered, 1));
         } catch (IOException | RuntimeException e) {
@@ -148,6 +157,34 @@ final class RawWebSocket implements Closeable {
         return out.append(BASE64[n >> 18 & 63]).append(BASE64[n >> 12 & 63]).append("==").toString();
     }
 
+    private static final class UpgradeInput extends FilterInputStream {
+        private final Socket socket;
+        private final long deadline;
+        private boolean upgrading = true;
+
+        UpgradeInput(Socket socket, int timeoutMs) throws IOException {
+            super(socket.getInputStream());
+            this.socket = socket;
+            this.deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        }
+
+        void complete() {
+            upgrading = false;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            if (upgrading) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    throw new SocketTimeoutException("WebSocket upgrade timed out");
+                }
+                socket.setSoTimeout((int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
+            }
+            return in.read(bytes, offset, length);
+        }
+    }
+
     private static String readLine(BufferedInputStream input) throws IOException {
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         int b;
@@ -170,6 +207,17 @@ final class RawWebSocket implements Closeable {
 
     boolean isClosed() {
         return closed;
+    }
+
+    void sendInitial(byte[] data) throws IOException {
+        try {
+            send(data);
+        } catch (IOException | RuntimeException failure) {
+            closed = true;
+            Dialer.closeQuietly(plain);
+            Dialer.closeQuietly(socket);
+            throw failure;
+        }
     }
 
     void send(byte[] data) throws IOException {

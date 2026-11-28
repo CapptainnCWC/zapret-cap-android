@@ -17,12 +17,16 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ListView;
 import android.widget.Switch;
@@ -35,10 +39,12 @@ import org.zapretcap.tgproxy.TgWsProxy;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /** Главный экран: включить, выключить и выбрать конфиг отдельно для Wi-Fi и мобильной сети. */
 public class MainActivity extends Activity implements AppState.Listener {
     private static final int REQUEST_VPN = 1;
+    private static final int REQUEST_PLAYBACK_VPN = 5;
 
     private final List<String> names = new ArrayList<>();
 
@@ -66,6 +72,7 @@ public class MainActivity extends Activity implements AppState.Listener {
     private String lastKind;
     private TextView tgStatus;
     private TextView tgStrategy;
+    private AlertDialog tgProfileDialog;
     private TextView updateButton;
     private boolean updateChecking;
     /** Обновление, которое ждёт разрешения на установку: после возврата из настроек оно продолжится само. */
@@ -73,8 +80,13 @@ public class MainActivity extends Activity implements AppState.Listener {
     private Switch tgSwitch;
     private View testButton;
     private AlertDialog testDialog;
+    private AlertDialog freezeChoiceDialog;
+    private AlertDialog partialChoiceDialog;
+    private AlertDialog saveProfileDialog;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable testTick = this::updateTest;
+    private YoutubePlaybackRequest displayingPlayback;
+    private AlertDialog playbackChoiceDialog;
     private final Runnable statsTick = new Runnable() {
         @Override
         public void run() {
@@ -129,12 +141,23 @@ public class MainActivity extends Activity implements AppState.Listener {
             }
         });
 
+        list.setOnItemLongClickListener((parent, view, position, id) -> {
+            int index = position - list.getHeaderViewsCount();
+            if (index < 0 || index >= names.size() || Data.generatedFile(this, names.get(index)) == null) {
+                return false;
+            }
+            String name = names.get(index);
+            new AlertDialog.Builder(this)
+                    .setTitle(Data.strategyLabel(this, name))
+                    .setItems(new String[]{getString(R.string.profile_send_mail)},
+                            (dialog, item) -> ProfileShare.compose(this, name))
+                    .show();
+            return true;
+        });
+
         toggle.setOnClickListener(v -> onToggle());
         testButton = header.findViewById(R.id.test_configs);
-        testButton.setOnClickListener(v -> {
-            ConfigTester.start(this);
-            updateTest();
-        });
+        testButton.setOnClickListener(v -> showTestSelection());
         header.findViewById(R.id.open_domains).setOnClickListener(
                 v -> startActivity(new Intent(this, DomainListActivity.class)));
 
@@ -151,6 +174,7 @@ public class MainActivity extends Activity implements AppState.Listener {
             }
         });
         header.findViewById(R.id.tg_connect).setOnClickListener(v -> connectTelegram());
+        header.findViewById(R.id.tg_profile_test).setOnClickListener(v -> pickWorkingTgProfile());
         tgStrategy = header.findViewById(R.id.tg_strategy_pick);
         tgStrategy.setOnClickListener(v -> pickTgStrategy());
         header.findViewById(R.id.tg_open_settings).setOnClickListener(
@@ -210,10 +234,33 @@ public class MainActivity extends Activity implements AppState.Listener {
     }
 
     @Override
+    protected void onPause() {
+        if (displayingPlayback != null && displayingPlayback.launched) {
+            displayingPlayback.leftApp = true;
+        }
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         handler.removeCallbacks(statsTick);
         handler.removeCallbacks(testTick);
+        if (tgProfileDialog != null) {
+            tgProfileDialog.dismiss();
+        }
         closeTestDialog();
+        if (freezeChoiceDialog != null) {
+            freezeChoiceDialog.dismiss();
+        }
+        if (partialChoiceDialog != null) {
+            partialChoiceDialog.dismiss();
+        }
+        if (saveProfileDialog != null) {
+            saveProfileDialog.dismiss();
+        }
+        if (playbackChoiceDialog != null) {
+            playbackChoiceDialog.dismiss();
+        }
         AppState.setListener(null);
         super.onStop();
     }
@@ -271,12 +318,12 @@ public class MainActivity extends Activity implements AppState.Listener {
         boolean on = phase == AppState.Phase.ON;
         if (on) {
             status.setText(R.string.status_on_short);
-            statusDetail.setText(getString(R.string.status_detail_on, AppState.strategy, getString(
+            statusDetail.setText(getString(R.string.status_detail_on, Data.strategyLabel(this, AppState.strategy), getString(
                     NetKind.CELL.equals(NetKind.current(this)) ? R.string.net_cell : R.string.net_wifi)));
             toggle.setText(R.string.turn_off);
         } else if (phase == AppState.Phase.STARTING) {
             status.setText(R.string.status_starting);
-            statusDetail.setText(AppState.strategy);
+            statusDetail.setText(Data.strategyLabel(this, AppState.strategy));
             toggle.setText(R.string.turn_off);
         } else {
             status.setText(R.string.status_off_short);
@@ -448,6 +495,82 @@ public class MainActivity extends Activity implements AppState.Listener {
                 .show();
     }
 
+    private void pickWorkingTgProfile() {
+        String initial = TgProxySettings.strategy(this);
+        List<String> candidates = TgProxySettings.strategyChoices(this);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.tg_profile_test)
+                .setMessage(getString(R.string.tg_profile_start, TgProxySettings.strategyLabel(this, initial)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .create();
+        TgProfileTest test = new TgProfileTest(this, TgProxySettings.load(this), message ->
+                runOnUiThread(() -> {
+                    if (dialog.isShowing()) {
+                        dialog.setMessage(message);
+                    }
+                }));
+        Thread worker = new Thread(() -> {
+            try {
+                TgProfileTest.Match match = test.search(initial, candidates);
+                runOnUiThread(() -> {
+                    if (dialog.isShowing()) {
+                        dialog.dismiss();
+                        showTgProfileResult(initial, match);
+                    }
+                });
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> {
+                    if (dialog.isShowing()) {
+                        dialog.setMessage(getString(R.string.tg_profile_error,
+                                e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setText(android.R.string.ok);
+                    }
+                });
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "tg-profile-test");
+        dialog.setOnDismissListener(ignored -> {
+            worker.interrupt();
+            test.cancel();
+            if (tgProfileDialog == dialog) {
+                tgProfileDialog = null;
+            }
+        });
+        tgProfileDialog = dialog;
+        dialog.show();
+        worker.start();
+    }
+
+    private void showTgProfileResult(String initial, TgProfileTest.Match match) {
+        AlertDialog.Builder result = new AlertDialog.Builder(this).setTitle(R.string.tg_profile_test);
+        if (match == null) {
+            result.setMessage(R.string.tg_profile_none).setPositiveButton(android.R.string.ok, null);
+        } else {
+            String label = match.name == null ? getString(R.string.tg_profile_generated)
+                    : TgProxySettings.strategyLabel(this, match.name);
+            result.setMessage(getString(R.string.tg_profile_found, label, match.checks)
+                    + "\n\n" + getString(R.string.tg_profile_media_note));
+            if (initial.equals(match.name)) {
+                result.setPositiveButton(android.R.string.ok, null);
+            } else {
+                result.setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.tg_profile_select, (dialog, which) -> {
+                            try {
+                                String profile = match.name == null
+                                        ? Data.saveTelegramProfile(this, label, match.generatedRules) : match.name;
+                                TgProxySettings.setStrategy(this, profile);
+                                updateTelegram();
+                            } catch (IOException e) {
+                                Toast.makeText(this, getString(R.string.tg_profile_error, e.getMessage()),
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+            }
+        }
+        result.show();
+    }
+
     private void updateTelegram() {
         tgStrategy.setText(getString(R.string.tg_strategy_pick,
                 TgProxySettings.strategyLabel(this, TgProxySettings.strategy(this))));
@@ -502,7 +625,75 @@ public class MainActivity extends Activity implements AppState.Listener {
         }
     }
 
+    private void showTestSelection() {
+        if (ConfigTester.pending() != null) {
+            updateTest();
+            return;
+        }
+        List<Map.Entry<String, List<String>>> websites;
+        try {
+            websites = new ArrayList<>(ConfigTester.websiteChoices(this).entrySet());
+        } catch (IOException e) {
+            Toast.makeText(this, getString(R.string.test_failed, e.getMessage()), Toast.LENGTH_LONG).show();
+            return;
+        }
+        List<String> labels = new ArrayList<>();
+        labels.add(getString(R.string.test_select_youtube));
+        labels.add(getString(R.string.test_select_discord));
+        labels.add(getString(R.string.test_select_music));
+        int firstWebsite = labels.size();
+        for (Map.Entry<String, List<String>> site : websites) {
+            labels.add(site.getKey());
+        }
+        int freezeOption = labels.size();
+        labels.add(getString(R.string.test_select_freeze));
+        boolean[] checked = new boolean[labels.size()];
+        java.util.Arrays.fill(checked, 0, freezeOption, true);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.test_select_title)
+                .setMultiChoiceItems(labels.toArray(new String[0]), checked, (dialog, index, enabled) -> {
+                    checked[index] = enabled;
+                    boolean any = false;
+                    for (boolean value : checked) {
+                        any |= value;
+                    }
+                    ((AlertDialog) dialog).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(any);
+                })
+                .setPositiveButton(R.string.test_button, (dialog, which) -> {
+                    List<String> selected = new ArrayList<>();
+                    for (int index = 0; index < websites.size(); index++) {
+                        if (checked[index + firstWebsite]) {
+                            selected.addAll(websites.get(index).getValue());
+                        }
+                    }
+                    startTest(new ConfigTester.Selection(checked[0], checked[2], checked[1],
+                            checked[freezeOption], selected));
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void startTest(ConfigTester.Selection selection) {
+        if (selection.youtube && YoutubePlaybackRequest.videoIntent().resolveActivity(getPackageManager()) == null) {
+            Toast.makeText(this, R.string.test_youtube_app_missing, Toast.LENGTH_LONG).show();
+            return;
+        }
+        ConfigTester.start(this, selection);
+        updateTest();
+    }
+
     private void updateTest() {
+        YoutubePlaybackRequest request = ConfigTester.playbackRequest();
+        if (request != null) {
+            if (testDialog != null) {
+                closeTestDialog();
+            }
+            updatePlayback(request);
+            handler.removeCallbacks(testTick);
+            handler.postDelayed(testTick, 500);
+            return;
+        }
+        closePlayback();
         ConfigTester test = ConfigTester.pending();
         if (test == null) {
             closeTestDialog();
@@ -510,8 +701,33 @@ public class MainActivity extends Activity implements AppState.Listener {
         }
         if (test.finished()) {
             closeTestDialog();
-            test.markShown();
-            showTestResults(test);
+            if (partialChoiceDialog != null) {
+                partialChoiceDialog.dismiss();
+            }
+            if (test.hasDraft()) {
+                if (saveProfileDialog == null) {
+                    showSaveProfile(test);
+                }
+            } else {
+                test.markShown();
+                showTestResults(test);
+            }
+            return;
+        }
+        if (test.awaitingPartialChoice()) {
+            closeTestDialog();
+            handler.removeCallbacks(testTick);
+            if (partialChoiceDialog == null) {
+                showPartialChoice(test);
+            }
+            return;
+        }
+        if (test.awaitingFreezeChoice()) {
+            closeTestDialog();
+            handler.removeCallbacks(testTick);
+            if (freezeChoiceDialog == null) {
+                showFreezeChoice(test);
+            }
             return;
         }
         if (testDialog == null) {
@@ -519,15 +735,134 @@ public class MainActivity extends Activity implements AppState.Listener {
                     .setTitle(R.string.test_title)
                     .setMessage(test.progress())
                     .setCancelable(false)
+                    .setPositiveButton(R.string.test_save_and_skip, null)
                     .setNegativeButton(android.R.string.cancel, (dialog, which) -> test.cancel())
                     .show();
+            testDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                test.requestSaveAndSkip();
+                updateTest();
+            });
             // проверка идёт несколько минут, а уснувший телефон исказил бы результат
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             testDialog.setMessage(test.progress());
         }
+        testDialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(test.canSaveAndSkip());
+        testDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(!test.partial() || test.checkingPartial());
         handler.removeCallbacks(testTick);
         handler.postDelayed(testTick, 500);
+    }
+
+    private void showFreezeChoice(ConfigTester test) {
+        List<CharSequence> options = new ArrayList<>();
+        options.add(getString(R.string.test_freeze_continue));
+        options.add(getString(R.string.test_freeze_skip));
+        if (test.canSaveAndSkip()) {
+            options.add(getString(R.string.test_save_and_skip));
+        }
+        freezeChoiceDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.test_freeze_choice)
+                .setItems(options.toArray(new CharSequence[0]), (dialog, index) -> {
+                    if (index == 2) {
+                        test.requestSaveAndSkip();
+                    } else {
+                        test.chooseFreezeSearch(index == 0);
+                    }
+                    handler.post(testTick);
+                })
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> {
+                    test.cancel();
+                    handler.post(testTick);
+                })
+                .setCancelable(false)
+                .show();
+        freezeChoiceDialog.setOnDismissListener(ignored -> freezeChoiceDialog = null);
+    }
+
+    private void showPartialChoice(ConfigTester test) {
+        partialChoiceDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.test_partial_choice)
+                .setItems(new String[]{getString(R.string.test_partial_verify), getString(R.string.test_partial_save)},
+                        (dialog, index) -> {
+                            test.choosePartialVerification(index == 0);
+                            updateTest();
+                        })
+                .setCancelable(false)
+                .show();
+        partialChoiceDialog.setOnDismissListener(ignored -> partialChoiceDialog = null);
+    }
+
+    private void updatePlayback(YoutubePlaybackRequest request) {
+        if (request.status != null) {
+            closePlayback();
+            return;
+        }
+        if (request.launched) {
+            if (request.leftApp && playbackChoiceDialog == null && hasWindowFocus()) {
+                showPlaybackChoice(request);
+            }
+            return;
+        }
+        if (displayingPlayback != request) {
+            closePlayback();
+            displayingPlayback = request;
+            if (request.service == null) {
+                Intent consent = VpnService.prepare(this);
+                if (consent == null) {
+                    startPlaybackVpn(request);
+                } else {
+                    startActivityForResult(consent, REQUEST_PLAYBACK_VPN);
+                }
+            }
+        }
+        if (request.ready) {
+            try {
+                Toast.makeText(this, R.string.test_youtube_return, Toast.LENGTH_LONG).show();
+                request.launched = true;
+                startActivity(YoutubePlaybackRequest.videoIntent());
+            } catch (ActivityNotFoundException e) {
+                request.finish("player_unavailable");
+            }
+        }
+    }
+
+    private void showPlaybackChoice(YoutubePlaybackRequest request) {
+        playbackChoiceDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.test_youtube_result_question)
+                .setMessage(R.string.test_youtube_result_hint)
+                .setPositiveButton(R.string.test_youtube_yes,
+                        (dialog, which) -> request.finish(YoutubePlaybackRequest.CONFIRMED))
+                .setNegativeButton(R.string.test_youtube_no,
+                        (dialog, which) -> request.finish(YoutubePlaybackRequest.REJECTED))
+                .setNeutralButton(R.string.test_youtube_skip,
+                        (dialog, which) -> request.finish(YoutubePlaybackRequest.SKIPPED))
+                .setCancelable(false)
+                .show();
+        playbackChoiceDialog.setOnDismissListener(ignored -> playbackChoiceDialog = null);
+    }
+
+    private void startPlaybackVpn(YoutubePlaybackRequest request) {
+        if (request == null || request.status != null || request != ConfigTester.playbackRequest()) {
+            return;
+        }
+        Intent intent = new Intent(this, BypassVpnService.class).setAction(BypassVpnService.ACTION_YOUTUBE_PLAYBACK);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (RuntimeException e) {
+            request.finish("vpn_error");
+        }
+    }
+
+    private void closePlayback() {
+        if (playbackChoiceDialog != null) {
+            playbackChoiceDialog.dismiss();
+            playbackChoiceDialog = null;
+        }
+        displayingPlayback = null;
     }
 
     private void closeTestDialog() {
@@ -538,8 +873,66 @@ public class MainActivity extends Activity implements AppState.Listener {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
+    private void showSaveProfile(ConfigTester test) {
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(60)});
+        name.setHint(R.string.profile_name_hint);
+        FrameLayout field = new FrameLayout(this);
+        int margin = Math.round(24 * getResources().getDisplayMetrics().density);
+        field.setPadding(margin, 0, margin, 0);
+        field.addView(name, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.profile_save_title)
+                .setMessage(test.partial()
+                        ? test.partialVerificationMessage() + "\n\n" + getString(R.string.profile_provider_hint)
+                        : getString(R.string.profile_provider_hint))
+                .setView(field)
+                .setPositiveButton(R.string.profile_save, null)
+                .setNegativeButton(android.R.string.cancel, (ignored, which) -> test.markShown())
+                .create();
+        saveProfileDialog = dialog;
+        dialog.setOnCancelListener(ignored -> test.markShown());
+        dialog.setOnDismissListener(ignored -> saveProfileDialog = null);
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String label = name.getText().toString().trim();
+            if (!Data.validProfileLabel(label)) {
+                name.setError(getString(R.string.profile_name_invalid));
+                return;
+            }
+            try {
+                test.saveDraft(label);
+            } catch (IOException e) {
+                name.setError(e.getMessage());
+                return;
+            }
+            test.markShown();
+            dialog.dismiss();
+            showTestResults(test);
+        }));
+        dialog.show();
+    }
+
     private void showTestResults(ConfigTester test) {
         if (test.cancelled()) {
+            return;
+        }
+        if (test.partial() && test.generatedName() != null) {
+            String name = test.generatedName();
+            loadStrategies();
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.test_title)
+                    .setMessage(getString(R.string.profile_partial_saved, Data.strategyLabel(this, name)))
+                    .setNeutralButton(R.string.profile_send_mail, (dialog, which) -> ProfileShare.compose(this, name))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        boolean sameNetwork = test.sameNetwork();
+        if (!sameNetwork && test.generatedName() == null) {
+            AppState.set(AppState.phase, AppState.strategy, getString(R.string.test_network_changed));
             return;
         }
         if (test.error() != null || test.results().isEmpty()) {
@@ -553,19 +946,25 @@ public class MainActivity extends Activity implements AppState.Listener {
         int direct = baseline.ok;
         int freezeTotal = test.freezeTotal();
         // как в Linux-версии: сначала сайты, при равенстве - меньше фризов
-        boolean helps = best.ok > direct || (best.ok == direct && best.frozenPermille() < baseline.frozenPermille());
+        boolean helps = best.name.equals(test.generatedName()) || best.ok > direct || (best.ok == direct && (
+                best.frozenPermille() < baseline.frozenPermille()
+                || (best.frozenPermille() == baseline.frozenPermille() && best.video != null
+                && baseline.video != null && best.video.klass() < baseline.video.klass())));
         // конфиг запоминается для той сети, в которой шла проверка
         showKind(test.kind());
-        if (helps) {
+        if (helps && sameNetwork) {
             selectStrategy(best.name);
+        }
+        if (!names.contains(best.name)) {
+            loadStrategies();
         }
         List<String> rows = new ArrayList<>();
         for (ConfigTester.Result result : results) {
             int frozen = result.freeze == null ? 0 : result.freeze.frozen;
             int checked = result.freeze == null ? 0 : result.freeze.total();
             String row = result.ttl > 0
-                    ? getString(R.string.test_row_ttl, result.ok, total, result.name, frozen, checked, result.ttl)
-                    : getString(R.string.test_row, result.ok, total, result.name, frozen, checked);
+                    ? getString(R.string.test_row_ttl, result.ok, total, Data.strategyLabel(this, result.name), frozen, checked, result.ttl)
+                    : getString(R.string.test_row, result.ok, total, Data.strategyLabel(this, result.name), frozen, checked);
             rows.add(result.video == null ? row : row + " · " + result.video.text(this));
         }
         TextView header = new TextView(this);
@@ -574,23 +973,46 @@ public class MainActivity extends Activity implements AppState.Listener {
         int bestFrozen = best.freeze == null ? 0 : best.freeze.frozen;
         int directFrozen = baseline.freeze == null ? 0 : baseline.freeze.frozen;
         header.setText(helps
-                ? getString(R.string.test_chosen, best.name, best.ok, total, bestFrozen, freezeTotal, direct,
-                        directFrozen, test.freezeTargets())
+                ? (sameNetwork
+                        ? (best.freeze == null
+                                ? getString(R.string.test_chosen_sites, Data.strategyLabel(this, best.name), best.ok, total)
+                                : getString(R.string.test_chosen, Data.strategyLabel(this, best.name), best.ok, total,
+                                        bestFrozen, freezeTotal, direct, directFrozen, test.freezeTargets()))
+                        : getString(R.string.profile_saved_network_changed, Data.strategyLabel(this, best.name)))
                 : getString(R.string.test_none, direct, total, directFrozen, freezeTotal));
+        if (test.skippedFreeze()) {
+            header.append(getString(R.string.test_freeze_skipped));
+        }
         if (baseline.video != null) {
             header.append(getString(R.string.video_baseline, baseline.video.text(this)));
+        }
+        if (test.youtubePlaybackConfirmed()) {
+            if (test.total() == 0 && best.freeze == null && best.name.equals(selected())) {
+                header.setText(getString(R.string.test_youtube_profile_verified, Data.strategyLabel(this, best.name)));
+            } else {
+                header.append(getString(R.string.test_combined_youtube_confirmed));
+            }
+        } else if (test.youtubePlaybackSkipped()) {
+            header.append(getString(R.string.test_combined_youtube_skipped));
+        } else if (test.checksYoutube() && best.name.equals(test.generatedName())) {
+            header.append(getString(R.string.test_combined_udp_confirmed));
         }
         ListView rowsView = new ListView(this);
         rowsView.addHeaderView(header, null, false);
         rowsView.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows));
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog.Builder resultDialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.test_title)
                 .setView(rowsView)
-                .setPositiveButton(android.R.string.ok, null)
-                .show();
+                .setPositiveButton(android.R.string.ok, null);
+        if (best.name.equals(test.generatedName())) {
+            resultDialog.setNeutralButton(R.string.profile_send_mail, (item, which) -> ProfileShare.compose(this, best.name));
+        }
+        AlertDialog dialog = resultDialog.show();
         rowsView.setOnItemClickListener((parent, view, position, id) -> {
             // первая строка списка - заголовок
-            selectStrategy(results.get(position - rowsView.getHeaderViewsCount()).name);
+            if (sameNetwork && test.sameNetwork()) {
+                selectStrategy(results.get(position - rowsView.getHeaderViewsCount()).name);
+            }
             dialog.dismiss();
         });
     }
@@ -732,6 +1154,16 @@ public class MainActivity extends Activity implements AppState.Listener {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_PLAYBACK_VPN) {
+            if (displayingPlayback != null) {
+                if (resultCode == RESULT_OK) {
+                    startPlaybackVpn(displayingPlayback);
+                } else {
+                    displayingPlayback.finish("vpn_denied");
+                }
+            }
+            return;
+        }
         if (requestCode == REQUEST_VPN) {
             if (resultCode == RESULT_OK) {
                 startVpn();
@@ -775,7 +1207,7 @@ public class MainActivity extends Activity implements AppState.Listener {
                     : LayoutInflater.from(parent.getContext()).inflate(R.layout.item_config, parent, false);
             String name = getItem(position);
             boolean chosen = name.equals(selected());
-            ((TextView) row.findViewById(R.id.config_name)).setText(name);
+            ((TextView) row.findViewById(R.id.config_name)).setText(Data.strategyLabel(MainActivity.this, name));
             row.findViewById(R.id.config_check).setVisibility(chosen ? View.VISIBLE : View.INVISIBLE);
             row.setBackgroundResource(chosen ? R.drawable.bg_row_selected : R.drawable.bg_row);
             TextView detail = row.findViewById(R.id.config_detail);

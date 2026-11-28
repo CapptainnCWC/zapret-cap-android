@@ -17,7 +17,37 @@ public class TestReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         String cmd = intent.getStringExtra("cmd");
         Log.i("ZapretCapTest", "cmd=" + cmd + " phase=" + AppState.phase + " strategy=" + AppState.strategy);
-        if ("start".equals(cmd)) {
+        if ("youtube-udp-test".equals(cmd)) {
+            if (VpnService.prepare(context) != null || BypassVpnService.udpExperiment != null) {
+                return;
+            }
+            android.net.Network network = NetKind.physical(context);
+            if (network == null) {
+                return;
+            }
+            YoutubePlaybackRequest request = new YoutubePlaybackRequest(java.util.Arrays.asList(
+                    "-j %LISTS%/vpn-ipset-exclude.txt",
+                    "-K u -V 443 -a 6 -t 64 -l %FAKE%/quic_initial_www_google_com.bin"), network);
+            request.youtubeUdpOnly = true;
+            BypassVpnService.udpExperiment = request;
+            Intent start = new Intent(context, BypassVpnService.class)
+                    .setAction(BypassVpnService.ACTION_YOUTUBE_PLAYBACK).putExtra("udp_experiment", true);
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(start);
+                } else {
+                    context.startService(start);
+                }
+            } catch (RuntimeException e) {
+                BypassVpnService.udpExperiment = null;
+                Log.e("ZapretCapTest", "Cannot start UDP experiment", e);
+            }
+        } else if ("youtube-udp-stop".equals(cmd)) {
+            YoutubePlaybackRequest request = BypassVpnService.udpExperiment;
+            if (request != null && request.service != null) {
+                request.service.endPlayback(request);
+            }
+        } else if ("start".equals(cmd)) {
             String strategy = intent.getStringExtra("strategy");
             BypassVpnService.prefs(context).edit()
                     .putString("strategy", strategy)

@@ -211,15 +211,32 @@
                 style="@style/TonalButton"
                 android:layout_width="0dp"
                 android:layout_marginEnd="4dp"
-                android:layout_weight="3"
-                android:text="@string/tg_connect" />
+                android:layout_weight="1"
+                android:contentDescription="@string/tg_connect"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/tg_connect_short" />
+
+            <TextView
+                android:id="@+id/tg_profile_test"
+                style="@style/TonalButton"
+                android:layout_width="0dp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
+                android:contentDescription="@string/tg_profile_test"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/tg_profile_test_short" />
 
             <TextView
                 android:id="@+id/tg_open_settings"
                 style="@style/TonalButton"
                 android:layout_width="0dp"
                 android:layout_marginStart="4dp"
-                android:layout_weight="2"
+                android:layout_weight="1"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
                 android:text="@string/tg_settings" />
         </LinearLayout>
     </LinearLayout>

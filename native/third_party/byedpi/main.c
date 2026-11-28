@@ -4,6 +4,10 @@
 #include <getopt.h>
 #include <limits.h>
 
+#ifdef __ANDROID__
+#include <android/multinetwork.h>
+#endif
+
 #include "params.h"
 #include "proxy.h"
 #include "packets.h"
@@ -641,8 +645,19 @@ void clear_params(void)
 }
 
 
-int main(int argc, char **argv) 
+int main(int argc, char **argv)
 {
+    #ifdef __ANDROID__
+    const char *network = getenv("ZAPRET_CAP_PHYSICAL_NETWORK");
+    if (network && *network) {
+        char *end = NULL;
+        net_handle_t handle = strtoull(network, &end, 10);
+        if (!handle || *end || android_setprocnetwork(handle) != 0) {
+            uniperror("android_setprocnetwork");
+            return -1;
+        }
+    }
+    #endif
     #ifdef _WIN32
     WSADATA wsa;
     

@@ -82,33 +82,24 @@ final class Bridge {
                 return true;
             }
         }
-        return destination != null && tcpFallback(client, in, out, destination, relayInit, label, ctx);
+        return destination != null && tcpFallback(client, in, out, destination, relayInit, label, ctx, media ? -dc : dc);
     }
 
     private boolean workerFallback(Socket client, InputStream in, OutputStream out, byte[] relayInit, String label,
                                    Mtproto.CryptoCtx ctx, int dc, boolean test, boolean media, String destination)
             throws IOException, InterruptedException {
-        ProxyConfig config = proxy.config();
         Pools.CfWorkerPool pool = proxy.workerPool();
-        IdlePool.Idle pooled = test ? null : pool.get(dc, destination);
-        RawWebSocket ws = pooled != null ? pooled.ws : null;
-        if (ws == null) {
-            for (String domain : pool.availableDomains()) {
-                try {
-                    ws = RawWebSocket.connect(config, domain, domain, 10000,
-                            Pools.CfWorkerPool.path(dc, destination), null, !config.disableSecure);
-                    break;
-                } catch (IOException | RuntimeException e) {
-                    ProxyLog.w("[" + label + "] DC" + dc + " CF Worker недоступен: " + e);
-                }
-            }
-            if (ws == null) {
-                return false;
-            }
+        IdlePool.Idle connection = test ? null : pool.get(dc, destination, media);
+        if (connection == null) {
+            connection = pool.connectOne(dc, destination, 10000, media);
         }
+        if (connection == null) {
+            return false;
+        }
+        RawWebSocket ws = connection.ws;
         ProxyLog.i("[" + label + "] DC" + dc + (media ? " media" : "") + " -> CF Worker");
         proxy.stats().connectionsCfproxy.incrementAndGet();
-        ws.send(relayInit);
+        ws.sendInitial(relayInit);
         bridgeWs(client, in, out, ws, label, ctx, dc, media, null, null);
         return true;
     }
@@ -122,7 +113,7 @@ final class Bridge {
         for (String base : proxy.cfDomains().forDc(dc)) {
             String domain = "kws" + dc + "." + base;
             try {
-                ws = RawWebSocket.connect(config, domain, domain, 10000, Mtproto.WS_PATH, null, !config.disableSecure);
+                ws = RawWebSocket.connect(config, domain, domain, 10000, Mtproto.WS_PATH, null, !config.disableSecure, media ? -dc : dc);
                 chosen = base;
                 break;
             } catch (IOException | RuntimeException e) {
@@ -135,7 +126,7 @@ final class Bridge {
         ProxyLog.i("[" + label + "] DC" + dc + (media ? " media" : "") + " -> CF-прокси");
         proxy.cfDomains().setDomainForDc(dc, chosen);
         proxy.stats().connectionsCfproxy.incrementAndGet();
-        ws.send(relayInit);
+        ws.sendInitial(relayInit);
         String domain = chosen;
         bridgeWs(client, in, out, ws, label, ctx, dc, media, splitter, new Watch(false) {
             @Override
@@ -147,37 +138,39 @@ final class Bridge {
     }
 
     private boolean tcpFallback(Socket client, InputStream in, OutputStream out, String destination, byte[] relayInit,
-                                String label, Mtproto.CryptoCtx ctx) throws IOException, InterruptedException {
+                                String label, Mtproto.CryptoCtx ctx, int dcRoute) throws IOException, InterruptedException {
+        String key = dcRoute + ":" + destination;
         synchronized (tcpConnecting) {
-            Long retryAfter = tcpRetryAfter.get(destination);
-            if (tcpConnecting.contains(destination) || (retryAfter != null && System.nanoTime() < retryAfter)) {
+            Long retryAfter = tcpRetryAfter.get(key);
+            if (tcpConnecting.contains(key) || (retryAfter != null && System.nanoTime() < retryAfter)) {
                 return false;
             }
-            tcpConnecting.add(destination);
+            tcpConnecting.add(key);
         }
-        Socket remote;
+        Socket remote = null;
         try {
             ProxyLog.i("[" + label + "] напрямую к " + destination);
-            remote = Dialer.tcp(destination, 443, 10000);
+            remote = Dialer.tcp(destination, 443, 10000, proxy.config().socksPort(dcRoute));
             RawWebSocket.setSocketOptions(remote, proxy.config().bufferSize);
             remote.getOutputStream().write(relayInit);
             remote.getOutputStream().flush();
         } catch (IOException | RuntimeException e) {
+            Dialer.closeQuietly(remote);
             synchronized (tcpConnecting) {
-                tcpConnecting.remove(destination);
-                Integer previous = tcpFailures.get(destination);
+                tcpConnecting.remove(key);
+                Integer previous = tcpFailures.get(key);
                 int failures = previous == null ? 1 : previous + 1;
-                tcpFailures.put(destination, failures);
+                tcpFailures.put(key, failures);
                 long delay = Math.min(TCP_BACKOFF_INITIAL_MS << Math.min(failures - 1, 7), TCP_BACKOFF_MAX_MS);
-                tcpRetryAfter.put(destination, System.nanoTime() + delay * 1_000_000L);
+                tcpRetryAfter.put(key, System.nanoTime() + delay * 1_000_000L);
                 ProxyLog.w("[" + label + "] напрямую не удалось, повтор через " + delay / 1000 + " с");
             }
             return false;
         }
         synchronized (tcpConnecting) {
-            tcpConnecting.remove(destination);
-            tcpFailures.remove(destination);
-            tcpRetryAfter.remove(destination);
+            tcpConnecting.remove(key);
+            tcpFailures.remove(key);
+            tcpRetryAfter.remove(key);
         }
         proxy.stats().connectionsTcpFallback.incrementAndGet();
         bridgeTcp(client, in, out, remote, ctx);

@@ -69,6 +69,10 @@ abstract class IdlePool<K> {
     /** Открывает новое соединение или возвращает null, если ни один способ не сработал. */
     abstract Idle connect(K key);
 
+    boolean canRefill(K key) {
+        return true;
+    }
+
     /** Готовое соединение или null, если за короткое время его получить не удалось. */
     Idle take(K key) throws InterruptedException {
         long deadline = System.nanoTime() + MISS_WAIT_NANOS;
@@ -135,7 +139,8 @@ abstract class IdlePool<K> {
             bucket = bucket(key);
             int target = targetSize();
             needed = target - bucket.idle.size();
-            if (target <= 0 || needed <= 0 || bucket.refilling || System.nanoTime() < bucket.refillAfter) {
+            if (target <= 0 || needed <= 0 || bucket.refilling || System.nanoTime() < bucket.refillAfter
+                    || !canRefill(key)) {
                 return;
             }
             bucket.refilling = true;
@@ -165,16 +170,19 @@ abstract class IdlePool<K> {
                     idle.ws.close();
                 }
                 if (left.decrementAndGet() == 0) {
-                    refillFinished(bucket, connected.get(), key);
+                    refillFinished(bucket, generation, connected.get(), key);
                 }
             });
         }
     }
 
-    private void refillFinished(Bucket bucket, int connected, K key) {
+    private void refillFinished(Bucket bucket, int generation, int connected, K key) {
         synchronized (this) {
+            if (closed || bucket.generation != generation) {
+                return;
+            }
             bucket.refilling = false;
-            if (connected > 0) {
+            if (connected > 0 || !canRefill(key)) {
                 bucket.failures = 0;
                 bucket.refillAfter = 0;
             } else {
@@ -257,6 +265,7 @@ abstract class IdlePool<K> {
                 bucket.failures = 0;
                 bucket.refillAfter = 0;
                 bucket.generation++;
+                bucket.refilling = false;
             }
             notifyAll();
         }

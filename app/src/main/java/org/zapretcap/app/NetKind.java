@@ -56,7 +56,7 @@ final class NetKind {
         return fallback;
     }
 
-    private static boolean isPhysical(NetworkCapabilities capabilities) {
+    static boolean isPhysical(NetworkCapabilities capabilities) {
         return capabilities != null && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }

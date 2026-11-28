@@ -4,14 +4,23 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLRequest;
 import com.yausername.youtubedl_android.YoutubeDLResponse;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Locale;
@@ -80,6 +89,15 @@ final class VideoTest {
                 return FAIL;
             }
             return stall ? STALL : SLOW;
+        }
+
+        String status() {
+            switch (klass()) {
+                case OK: return "ok";
+                case SLOW: return "slow";
+                case STALL: return "stall";
+                default: return "failed";
+            }
         }
 
         /** КБ/с, десятичные: байт за миллисекунду. */
@@ -189,15 +207,86 @@ final class VideoTest {
         return info.isFile() && System.currentTimeMillis() - info.lastModified() < INFO_LIFETIME_MS;
     }
 
+    static final class Media {
+        final URI uri;
+        final String userAgent;
+
+        Media(URI uri, String userAgent) {
+            this.uri = uri;
+            this.userAgent = userAgent;
+        }
+    }
+
+    Media videoMedia() throws IOException, JSONException {
+        if (!prepared()) {
+            return null;
+        }
+        StringBuilder data = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new FileInputStream(info), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                data.append(line);
+            }
+        }
+        JSONObject metadata = new JSONObject(data.toString());
+        return selectVideoMedia(metadata.optJSONArray("formats"), metadata.optJSONObject("http_headers"), "");
+    }
+
+    static Media selectVideoMedia(JSONArray formats, JSONObject defaultHeaders, String defaultUserAgent) {
+        if (formats == null) {
+            return null;
+        }
+        Media selected = null;
+        int best = Integer.MAX_VALUE;
+        for (int i = 0; i < formats.length(); i++) {
+            JSONObject format = formats.optJSONObject(i);
+            if (format == null || !"https".equals(format.optString("protocol"))
+                    || "none".equals(format.optString("vcodec", "none"))
+                    || format.optLong("filesize", Long.MAX_VALUE) < MediaHttp3.SAMPLE_BYTES) {
+                continue;
+            }
+            int height = format.optInt("height");
+            int distance = height > 0 ? Math.abs(360 - height) : Integer.MAX_VALUE - 1;
+            if (distance >= best) {
+                continue;
+            }
+            try {
+                URI uri = new URI(format.optString("url"));
+                String host = uri.getHost();
+                if ("https".equalsIgnoreCase(uri.getScheme()) && uri.getUserInfo() == null
+                        && (uri.getPort() == -1 || uri.getPort() == 443)
+                        && host != null && host.toLowerCase(Locale.ROOT).endsWith(".googlevideo.com")
+                        && uri.getPath() != null && uri.getPath().startsWith("/videoplayback")) {
+                    JSONObject headers = format.optJSONObject("http_headers");
+                    if (headers == null) {
+                        headers = defaultHeaders;
+                    }
+                    selected = new Media(uri, headers == null ? defaultUserAgent
+                            : headers.optString("User-Agent", defaultUserAgent));
+                    best = distance;
+                }
+            } catch (URISyntaxException ignored) {
+                // Other video formats can contain a valid direct URI.
+            }
+        }
+        return selected;
+    }
+
     /**
      * Разбирает ролик один раз: частые запросы к YouTube с одного адреса приводят к проверке «вы не бот».
      *
      * @param socksPort движок, через который идёт запрос, 0 - напрямую
      */
-    boolean prepare(int socksPort) {
+    boolean prepare(int socksPort, BuilderLog log, String check) {
         if (prepared()) {
+            log.detail("video_metadata", check, "status", "cached");
             return true;
         }
+        long start = System.nanoTime();
+        log.event("video_metadata_start", check, "through_socks", socksPort > 0, "timeout_s", 45);
+        boolean ok = false;
+        String error = null;
         dir.mkdirs();
         YoutubeDLRequest request = new YoutubeDLRequest(URL)
                 .addOption("-J")
@@ -215,18 +304,26 @@ final class VideoTest {
             YoutubeDLResponse response = YoutubeDL.getInstance().execute(request, id);
             String json = response.getOut();
             if (json == null || !json.trim().startsWith("{")) {
+                error = "invalid_json";
                 return false;
             }
             File temp = new File(dir, "info.json.tmp");
             try (OutputStream out = new FileOutputStream(temp)) {
                 out.write(json.getBytes(StandardCharsets.UTF_8));
             }
-            return temp.renameTo(info);
+            ok = temp.renameTo(info);
+            if (!ok) {
+                error = "cache_write_failed";
+            }
+            return ok;
         } catch (Throwable e) {
+            error = BuilderLog.error(e);
             Log.w(TAG, "video info failed", e);
             return false;
         } finally {
             watchdog.cancel(false);
+            log.event("video_metadata", check, "status", ok ? "ok" : "failed", "error", error,
+                    "duration_ms", (System.nanoTime() - start) / 1_000_000L);
         }
     }
 
@@ -235,7 +332,9 @@ final class VideoTest {
      *
      * @param socksPort движок стратегии (режим VPN: само приложение исключено из туннеля), 0 - напрямую
      */
-    Score download(int socksPort) {
+    Score download(int socksPort, BuilderLog log, String check) {
+        long start = System.nanoTime();
+        log.event("video_download_start", check, "format", FORMAT, "timeout_s", TIMEOUT_S, "socket_timeout_s", STALL_S);
         dir.mkdirs();
         deleteMedia();
         YoutubeDLRequest request = new YoutubeDLRequest(Collections.emptyList())
@@ -263,6 +362,7 @@ final class VideoTest {
             YoutubeDL.getInstance().destroyProcessById(id);
         }, TIMEOUT_S, TimeUnit.SECONDS);
         boolean failed = false;
+        String error = null;
         try {
             YoutubeDL.getInstance().execute(request, id, (progress, eta, line) -> {
                 if (line != null && line.startsWith("@video ")) {
@@ -274,12 +374,17 @@ final class VideoTest {
             killed[0] = true;
         } catch (Throwable e) {
             failed = true;
+            error = BuilderLog.error(e);
             Log.i(TAG, "video download ended with error: " + e.getMessage());
         } finally {
             watchdog.cancel(false);
             deleteMedia();
         }
-        return score(last[0], killed[0], failed);
+        Score score = score(last[0], killed[0], failed);
+        log.event("video_download", check, "status", score.status(), "received_bytes", score.bytes,
+                "total_bytes", score.total, "download_ms", score.millis, "speed_kb_s", score.speed(),
+                "duration_ms", (System.nanoTime() - start) / 1_000_000L, "watchdog", killed[0], "error", error);
+        return score;
     }
 
     /** Строка «@video статус байт размер секунд» и то, как закончился yt-dlp. */
