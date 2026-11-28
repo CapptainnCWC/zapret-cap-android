@@ -144,6 +144,7 @@
     <string name="domains_tab_exclude">Не трогать</string>
     <string name="domains_general_hint">К этим сайтам и их поддоменам применяется обход. Добавьте сюда сайт, который не открывается.</string>
     <string name="domains_google_hint">Домены YouTube и Google. У многих конфигов для них свои приёмы.</string>
+    <string name="domains_exclude_ru">Зона .ru всегда в списке «Не трогать».</string>
     <string name="domains_exclude_hint">Эти сайты идут без изменений. Добавьте сюда сайт, который работает без обхода, а с ним ломается.</string>
     <string name="domains_input_hint">Найти или добавить: example.com</string>
     <string name="domains_add">Добавить домен</string>

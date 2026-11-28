@@ -19,15 +19,24 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 final class TgProfileTest {
+    private static final int CANDIDATES_AT_ONCE = 2;
+    private static final int PROBES_AT_ONCE = 8;
+
     static final class Match {
         final String name;
         final String generatedRules;
@@ -42,12 +51,11 @@ final class TgProfileTest {
 
     private final Context context;
     private final ProxyConfig config;
-    private final MtprotoProbe probe = new MtprotoProbe();
+    private volatile boolean cancelled;
     private final Consumer<String> progress;
     private final String kind;
     private final List<Integer> routes = new ArrayList<>();
     private final Map<Integer, List<String>> accepted = new LinkedHashMap<>();
-    private List<String> fallback = Collections.emptyList();
     private AtomicFile draft;
     private final Network network;
     private final String probeSecret = ProxyConfig.randomSecret();
@@ -75,137 +83,273 @@ final class TgProfileTest {
 
     Match search(String selected, List<String> profiles) throws IOException, InterruptedException {
         draft = new AtomicFile(File.createTempFile("tgws-", ".vpn", context.getCacheDir()));
+        ExecutorService executor = Executors.newFixedThreadPool(PROBES_AT_ONCE);
         try {
+            Candidate initial = loadCandidate(selected);
+            if (initial != null) {
+                check(Collections.singletonList(initial), routes, executor, false);
+                if (accepted.size() == routes.size()) {
+                    return new Match(selected, null, String.join("\n", initial.results.values()));
+                }
+            }
+
             Set<String> presets = new LinkedHashSet<>();
-            presets.add(selected);
             presets.add(TgEngine.DIRECT);
             presets.addAll(profiles);
+            presets.remove(selected);
+            List<Candidate> batch = new ArrayList<>();
             for (String name : presets) {
-                requireActive();
-                if (!name.isEmpty()) {
-                    prepareEngine();
+                Candidate candidate = loadCandidate(name);
+                if (candidate != null) {
+                    batch.add(candidate);
                 }
-                TgRouteProfile candidate;
-                try {
-                    candidate = TgRouteProfile.load(context, kind, name);
-                } catch (IOException error) {
-                    ProxyLog.w("Проверка профиля Telegram · " + label(name) + " · " + error.getClass().getSimpleName());
-                    continue;
+                if (batch.size() == CANDIDATES_AT_ONCE) {
+                    Match match = tryBatch(batch, executor);
+                    if (match != null) {
+                        return match;
+                    }
+                    batch.clear();
                 }
-                if (name.equals(selected)) {
-                    fallback = candidate.fallback;
-                }
-                Match match = tryCandidate(name, candidate, name.equals(selected));
+            }
+            if (!batch.isEmpty()) {
+                Match match = tryBatch(batch, executor);
                 if (match != null) {
                     return match;
                 }
+                batch.clear();
             }
 
             prepareEngine();
             VpnStrategySearch search = VpnStrategySearch.actions(BypassSettings.fakeTtl(context, kind));
             while (search.hasNext()) {
                 requireActive();
-                Match match = tryCandidate(null, TgRouteProfile.all(Collections.singletonList(search.next())), false);
+                while (batch.size() < CANDIDATES_AT_ONCE && search.hasNext()) {
+                    TgRouteProfile profile = TgRouteProfile.all(Collections.singletonList(search.next()));
+                    batch.add(new Candidate(context.getString(R.string.tg_profile_generated), profile));
+                }
+                Match match = tryBatch(batch, executor);
                 if (match != null) {
                     return match;
                 }
+                batch.clear();
             }
             return null;
         } finally {
+            executor.shutdownNow();
             draft.delete();
         }
     }
 
-    private Match tryCandidate(String name, TgRouteProfile candidate, boolean initial)
-            throws IOException, InterruptedException {
-        List<Integer> pending = new ArrayList<>(routes);
-        pending.removeAll(accepted.keySet());
-        attempts++;
-        Map<Integer, String> checks = check(candidate, pending, label(name), false);
-        if (accepted.size() != routes.size()) {
+    private Candidate loadCandidate(String name) throws IOException, InterruptedException {
+        requireActive();
+        if (!name.isEmpty()) {
+            prepareEngine();
+        }
+        String label = TgProxySettings.strategyLabel(context, name);
+        try {
+            return new Candidate(label, TgRouteProfile.load(context, kind, name));
+        } catch (IOException error) {
+            ProxyLog.w("Проверка профиля Telegram · " + label + " · " + error.getClass().getSimpleName());
             return null;
         }
-        if (initial) {
-            return new Match(name, null, String.join("\n", checks.values()));
+    }
+
+    private Match tryBatch(List<Candidate> batch, ExecutorService executor) throws IOException, InterruptedException {
+        List<Integer> pending = new ArrayList<>(routes);
+        pending.removeAll(accepted.keySet());
+        check(batch, pending, executor, false);
+        if (accepted.size() != routes.size()) {
+            return null;
         }
         TgRouteProfile assembled;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(draft.openRead(), StandardCharsets.UTF_8))) {
             assembled = TgRouteProfile.readDraft(reader);
         }
-        checks = check(assembled, routes, context.getString(R.string.tg_profile_final), true);
+        Candidate finalCandidate = new Candidate(context.getString(R.string.tg_profile_final), assembled);
+        check(Collections.singletonList(finalCandidate), routes, executor, true);
         if (accepted.size() != routes.size()) {
             return null;
         }
-        return new Match(null, assembled.serialize(), String.join("\n", checks.values()));
+        return new Match(null, assembled.serialize(), String.join("\n", finalCandidate.results.values()));
     }
 
-    private Map<Integer, String> check(TgRouteProfile profile, List<Integer> tested, String label, boolean finalCheck)
+    private void check(List<Candidate> batch, List<Integer> tested, ExecutorService executor, boolean finalCheck)
             throws IOException, InterruptedException {
-        Map<Integer, String> results = new LinkedHashMap<>();
-        showProgress(label, results, "");
-        ProxyLog.i("Проверка профиля Telegram · " + attempts + " · " + label);
-        Map<Integer, List<String>> rules = new LinkedHashMap<>();
-        for (int dc : tested) {
-            rules.put(dc, profile.forRoute(dc));
-        }
-        // При контрольном прогоне запускаем тот же набор движков, который получит служба.
-        TgRouteProfile runtime = finalCheck ? profile : new TgRouteProfile(Collections.emptyList(), rules);
-        try (TgRouteProfile.Running engine = runtime.start(context)) {
-            TgWsProxy proxy = new TgWsProxy(config.forProfileTest(engine.fallback, engine.ports, probeSecret));
-            try {
+        CompletionService<ProbeResult> completed = new ExecutorCompletionService<>(executor);
+        List<Future<ProbeResult>> futures = new ArrayList<>();
+        List<CandidateRun> runs = new ArrayList<>();
+        IOException launchFailure = null;
+        try {
+            for (Candidate candidate : batch) {
                 requireActive();
-                proxy.start();
+                candidate.number = ++attempts;
                 for (int dc : tested) {
-                    requireActive();
-                    String route = context.getString(dc < 0 ? R.string.tg_profile_media : R.string.tg_profile_main);
-                    int number = Math.abs(dc);
-                    showProgress(label, results, context.getString(R.string.tg_profile_routes, number, route,
-                            context.getString(R.string.tg_profile_waiting)));
-                    String result;
-                    try {
-                        probe.check(proxy.localPort(), secret, dc);
-                        result = context.getString(R.string.tg_profile_ok);
-                    } catch (IOException failure) {
-                        requireActive();
-                        if (finalCheck) {
-                            accepted.remove(dc);
-                            writeDraft();
-                        }
-                        result = error(failure);
-                        record(results, dc, label, number, route, result);
-                        continue;
+                    candidate.results.put(dc, routeLine(dc, context.getString(R.string.tg_profile_waiting)));
+                }
+                showProgress(batch);
+                CandidateRun run;
+                try {
+                    run = new CandidateRun(candidate, tested, finalCheck);
+                } catch (IOException failure) {
+                    launchFailure = failure;
+                    for (int dc : tested) {
+                        record(candidate, dc, error(failure));
                     }
-                    requireActive();
-                    if (!finalCheck) {
-                        accepted.put(dc, profile.forRoute(dc));
-                        writeDraft();
-                    }
-                    record(results, dc, label, number, route, result);
+                    continue;
+                }
+                runs.add(run);
+                for (int dc : tested) {
+                    futures.add(completed.submit(() -> run.check(dc)));
+                }
+            }
+            if (runs.isEmpty() && launchFailure != null) {
+                throw launchFailure;
+            }
+            for (int remaining = futures.size(); remaining > 0; remaining--) {
+                requireActive();
+                ProbeResult outcome;
+                try {
+                    outcome = completed.take().get();
+                } catch (ExecutionException failure) {
+                    throw new IOException(failure.getCause());
                 }
                 requireActive();
-                return results;
-            } finally {
-                proxy.stop();
+                int dc = outcome.dc;
+                Candidate candidate = outcome.candidate;
+                if (outcome.failure == null) {
+                    if (!finalCheck && !accepted.containsKey(dc)) {
+                        accepted.put(dc, candidate.profile.forRoute(dc));
+                        writeDraft();
+                    }
+                    record(candidate, dc, context.getString(R.string.tg_profile_ok));
+                } else {
+                    if (finalCheck) {
+                        accepted.remove(dc);
+                        writeDraft();
+                    }
+                    record(candidate, dc, error(outcome.failure));
+                }
+                showProgress(batch);
+                if (!finalCheck && accepted.size() == routes.size()) {
+                    break;
+                }
+            }
+        } finally {
+            for (Future<ProbeResult> future : futures) {
+                future.cancel(true);
+            }
+            for (CandidateRun run : runs) {
+                run.probe.close();
+            }
+            boolean interrupted = false;
+            for (CandidateRun run : runs) {
+                try {
+                    run.close();
+                } catch (InterruptedException failure) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                throw new InterruptedException();
             }
         }
     }
 
-    private void record(Map<Integer, String> results, int dc, String label, int number, String route, String result) {
-        String line = context.getString(R.string.tg_profile_routes, number, route, result);
-        results.put(dc, line);
-        ProxyLog.i("Проверка профиля Telegram · " + label + " · " + line);
+    private static final class Candidate {
+        final String label;
+        final TgRouteProfile profile;
+        final Map<Integer, String> results = new LinkedHashMap<>();
+        long number;
+
+        Candidate(String label, TgRouteProfile profile) {
+            this.label = label;
+            this.profile = profile;
+        }
     }
 
-    private void showProgress(String label, Map<Integer, String> results, String running) {
+    private static final class ProbeResult {
+        final Candidate candidate;
+        final int dc;
+        final IOException failure;
+
+        ProbeResult(Candidate candidate, int dc, IOException failure) {
+            this.candidate = candidate;
+            this.dc = dc;
+            this.failure = failure;
+        }
+    }
+
+    private final class CandidateRun implements AutoCloseable {
+        final Candidate candidate;
+        final MtprotoProbe probe = new MtprotoProbe();
+        final TgRouteProfile.Running engine;
+        final TgWsProxy proxy;
+
+        CandidateRun(Candidate candidate, List<Integer> tested, boolean finalCheck) throws IOException, InterruptedException {
+            this.candidate = candidate;
+            Map<Integer, List<String>> rules = new LinkedHashMap<>();
+            for (int dc : tested) {
+                rules.put(dc, candidate.profile.forRoute(dc));
+            }
+            // Контрольный прогон запускает тот же профиль, что и служба.
+            TgRouteProfile runtime = finalCheck ? candidate.profile : new TgRouteProfile(Collections.emptyList(), rules);
+            engine = runtime.start(context);
+            proxy = new TgWsProxy(config.forProfileTest(engine.fallback, engine.ports, probeSecret));
+            boolean ready = false;
+            try {
+                proxy.start();
+                ready = true;
+            } finally {
+                if (!ready) {
+                    close();
+                }
+            }
+        }
+
+        ProbeResult check(int dc) {
+            try {
+                probe.check(proxy.localPort(), secret, dc);
+                return new ProbeResult(candidate, dc, null);
+            } catch (IOException failure) {
+                return new ProbeResult(candidate, dc, failure);
+            }
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            try {
+                proxy.stop();
+            } finally {
+                engine.close();
+            }
+        }
+    }
+
+    private String routeLine(int dc, String result) {
+        String route = context.getString(dc < 0 ? R.string.tg_profile_media : R.string.tg_profile_main);
+        return context.getString(R.string.tg_profile_routes, Math.abs(dc), route, result);
+    }
+
+    private void record(Candidate candidate, int dc, String result) {
+        String line = routeLine(dc, result);
+        candidate.results.put(dc, line);
+        ProxyLog.i("Проверка профиля Telegram · " + candidate.label + " · " + line);
+    }
+
+    private void showProgress(List<Candidate> batch) {
         List<String> lines = new ArrayList<>();
         lines.add(context.getString(R.string.tg_profile_count, accepted.size(), routes.size()));
-        lines.addAll(results.values());
-        lines.add(running);
-        progress.accept(context.getString(R.string.tg_profile_attempt, attempts, label, String.join("\n", lines)));
+        for (Candidate candidate : batch) {
+            if (candidate.number != 0) {
+                lines.add(context.getString(R.string.tg_profile_attempt, candidate.number, candidate.label,
+                        String.join("\n", candidate.results.values())));
+            }
+        }
+        progress.accept(String.join("\n\n", lines));
     }
 
     private TgRouteProfile assembled() {
-        return new TgRouteProfile(fallback, accepted);
+        return new TgRouteProfile(Collections.emptyList(), accepted);
     }
 
     private void writeDraft() throws IOException {
@@ -228,7 +372,7 @@ final class TgProfileTest {
     }
 
     void cancel() {
-        probe.close();
+        cancelled = true;
     }
 
     private String error(IOException failure) {
@@ -242,15 +386,11 @@ final class TgProfileTest {
     }
 
     private void requireActive() throws IOException, InterruptedException {
-        if (Thread.currentThread().isInterrupted()) {
+        if (cancelled || Thread.currentThread().isInterrupted()) {
             throw new InterruptedException();
         }
         if (network == null || !Objects.equals(network, NetKind.physical(context))) {
             throw new IOException(context.getString(R.string.test_network_changed));
         }
-    }
-
-    private String label(String name) {
-        return name == null ? context.getString(R.string.tg_profile_generated) : TgProxySettings.strategyLabel(context, name);
     }
 }

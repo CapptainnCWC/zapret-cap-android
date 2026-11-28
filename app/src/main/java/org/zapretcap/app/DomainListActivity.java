@@ -137,6 +137,10 @@ public class DomainListActivity extends Activity {
     }
 
     private void remove(String domain) {
+        if (kind == UserLists.Kind.EXCLUDE && UserLists.DIRECT_ZONE.equals(domain)) {
+            Toast.makeText(this, R.string.domains_exclude_ru, Toast.LENGTH_SHORT).show();
+            return;
+        }
         all.remove(domain);
         try {
             UserLists.save(this, kind, all);

@@ -425,7 +425,13 @@ final class Data {
         // Порты FCM и исключения доменов идут перед любыми действиями стратегии.
         args.add("-V");
         args.add(PUSH_PORTS);
+        String exclusion = "-K t,h -H %LISTS%/vpn-list-exclude.txt";
+        args.add("-An");
+        args.addAll(BypassSettings.substitute(context, ruleTokens(exclusion, 0, false), lists, fake, anyIpset));
         for (String line : excludeFirst(lines)) {
+            if (line.equals(exclusion)) {
+                continue;
+            }
             args.add("-An");
             args.addAll(BypassSettings.substitute(context, ruleTokens(line, ttl, everyFake), lists, fake, anyIpset));
         }

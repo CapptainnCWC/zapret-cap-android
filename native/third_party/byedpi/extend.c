@@ -196,10 +196,18 @@ static bool check_host(
         len = parse_http(buffer, n, &host, 0);
     }
     assert(len == 0 || host != 0);
-    if (len <= 0) {
+    if (len > 0 && host[len - 1] == '.') {
+        len--;
+    }
+    char normalized[253];
+    if (len <= 0 || (size_t)len > sizeof(normalized)) {
         return 0;
     }
-    struct elem *v = mem_get(hosts, host, len);
+    for (int i = 0; i < len; i++) {
+        char c = host[i];
+        normalized[i] = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+    }
+    struct elem *v = mem_get(hosts, normalized, len);
     return v && v->len <= len;
 }
 

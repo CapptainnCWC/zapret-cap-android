@@ -37,6 +37,8 @@ final class UserLists {
     }
 
     /** Пустой файл движки считают отсутствием фильтра, и обход применился бы ко всем сайтам. */
+    static final String DIRECT_ZONE = "ru";
+
     private static final String PLACEHOLDER = "domain.example.abc";
 
     private static volatile boolean changed;
@@ -78,7 +80,12 @@ final class UserLists {
         }
         syncBuiltin(context);
         try (InputStream in = new FileInputStream(custom)) {
-            return readLines(in);
+            List<String> domains = readLines(in);
+            if (kind == Kind.EXCLUDE) {
+                domains.remove(DIRECT_ZONE);
+                domains.add(0, DIRECT_ZONE);
+            }
+            return domains;
         }
     }
 

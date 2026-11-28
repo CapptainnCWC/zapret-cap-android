@@ -1,14 +1,19 @@
 package org.zapretcap.tgproxy;
 
 import java.io.Closeable;
-import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /** Два запроса req_pq_multi на одном соединении с обычным или медиа-маршрутом Telegram. */
 public final class MtprotoProbe implements Closeable {
@@ -17,19 +22,20 @@ public final class MtprotoProbe implements Closeable {
     private static final int REPLY = 0x05162463;
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private Socket active;
+    private final Set<Socket> active = new HashSet<>();
     private boolean closed;
 
     public void check(int port, byte[] secret, int dc) throws IOException {
-        try (Socket socket = new Socket()) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
+        Socket socket = new Socket();
+        try (socket) {
             synchronized (this) {
                 if (closed) {
                     throw new IOException("Проверка отменена");
                 }
-                active = socket;
+                active.add(socket);
             }
             socket.connect(new InetSocketAddress("127.0.0.1", port), TIMEOUT_MS);
-            socket.setSoTimeout(TIMEOUT_MS);
             byte[] init = Mtproto.generateInit(Mtproto.TAG_SECURE, dc, secret);
             byte[] keyAndIv = Arrays.copyOfRange(init, 8, 56);
             Mtproto.AesCtr send = cipher(keyAndIv, secret);
@@ -37,7 +43,7 @@ public final class MtprotoProbe implements Closeable {
             send.update(init);
             socket.getOutputStream().write(init);
 
-            DataInputStream input = new DataInputStream(socket.getInputStream());
+            InputStream input = socket.getInputStream();
             long msgId = 0;
             for (int i = 0; i < 2; i++) {
                 long millis = System.currentTimeMillis();
@@ -50,19 +56,35 @@ public final class MtprotoProbe implements Closeable {
                 socket.getOutputStream().write(send.update(frame.array()));
 
                 byte[] header = new byte[4];
-                input.readFully(header);
+                readFully(socket, input, header, deadline);
                 int length = ByteBuffer.wrap(receive.update(header)).order(ByteOrder.LITTLE_ENDIAN).getInt();
                 if (length < 4 || length > 64 * 1024) {
                     throw new IOException("Некорректная длина ответа MTProto");
                 }
                 byte[] body = new byte[length];
-                input.readFully(body);
+                readFully(socket, input, body, deadline);
                 verify(receive.update(body), nonce);
             }
         } finally {
             synchronized (this) {
-                active = null;
+                active.remove(socket);
             }
+        }
+    }
+
+    private static void readFully(Socket socket, InputStream input, byte[] bytes, long deadline) throws IOException {
+        int offset = 0;
+        while (offset < bytes.length) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                throw new SocketTimeoutException("MTProto reply timed out");
+            }
+            socket.setSoTimeout((int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
+            int read = input.read(bytes, offset, bytes.length - offset);
+            if (read < 0) {
+                throw new EOFException();
+            }
+            offset += read;
         }
     }
 
@@ -86,6 +108,9 @@ public final class MtprotoProbe implements Closeable {
     @Override
     public synchronized void close() {
         closed = true;
-        Dialer.closeQuietly(active);
+        for (Socket socket : active) {
+            Dialer.closeQuietly(socket);
+        }
+        active.clear();
     }
 }

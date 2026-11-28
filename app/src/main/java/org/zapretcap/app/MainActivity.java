@@ -648,7 +648,11 @@ public class MainActivity extends Activity implements AppState.Listener {
         int freezeOption = labels.size();
         labels.add(getString(R.string.test_select_freeze));
         boolean[] checked = new boolean[labels.size()];
-        java.util.Arrays.fill(checked, 0, freezeOption, true);
+        java.util.Arrays.fill(checked, 0, firstWebsite, true);
+        for (int index = firstWebsite; index < freezeOption; index++) {
+            String site = labels.get(index);
+            checked[index] = !site.equals("Chess.com") && !site.equals("Facebook");
+        }
         new AlertDialog.Builder(this)
                 .setTitle(R.string.test_select_title)
                 .setMultiChoiceItems(labels.toArray(new String[0]), checked, (dialog, index, enabled) -> {

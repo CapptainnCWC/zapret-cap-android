@@ -1200,6 +1200,7 @@ final class ConfigTester {
     static Map<String, List<String>> websiteChoices(Context context) throws IOException {
         List<String> excluded = UserLists.load(context, UserLists.Kind.EXCLUDE);
         Map<String, List<String>> websites = new LinkedHashMap<>();
+        addWebsite(websites, excluded, "WhatsApp", "web.whatsapp.com", "www.whatsapp.com");
         addWebsite(websites, excluded, "google.com", "google.com");
         // A larger response detects stalls that short HTTPS pages can miss.
         addWebsite(websites, excluded, "Cloudflare", "www.cloudflare.com", "speed.cloudflare.com/__down?bytes=100000");

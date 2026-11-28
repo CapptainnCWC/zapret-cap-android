@@ -692,45 +692,61 @@ public final class TgProxyUnit {
 
     private static void splitProxyLoopback() throws Exception {
         int[] routes = {2, 4, -2, -4};
+        int candidateCount = 2;
+        int total = routes.length * candidateCount;
         List<ServerSocket> servers = new ArrayList<>();
+        List<TgWsProxy> proxies = new ArrayList<>();
         List<java.util.concurrent.Future<?>> replies = new ArrayList<>();
-        java.util.Map<Integer, Integer> ports = new java.util.LinkedHashMap<>();
-        ExecutorService responders = Executors.newFixedThreadPool(routes.length);
+        List<java.util.concurrent.Future<?>> checks = new ArrayList<>();
+        ExecutorService responders = Executors.newFixedThreadPool(total);
+        ExecutorService clients = Executors.newFixedThreadPool(total);
+        CountDownLatch simultaneous = new CountDownLatch(total);
         ProxyConfig config = new ProxyConfig();
         config.dcRedirects.clear();
         config.fallbackCfproxy = false;
         byte[] secret = ProxyConfig.fromHex(config.secret);
         try (MtprotoProbe probe = new MtprotoProbe()) {
-            for (int route : routes) {
-                ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
-                servers.add(server);
-                ports.put(route, server.getLocalPort());
-                replies.add(responders.submit(() -> {
-                    replyThroughSocks(server, route);
-                    return null;
-                }));
-            }
-            TgWsProxy proxy = new TgWsProxy(config.forProfileTest(0, ports, config.secret));
-            try {
+            for (int i = 0; i < candidateCount; i++) {
+                java.util.Map<Integer, Integer> ports = new java.util.LinkedHashMap<>();
+                for (int route : routes) {
+                    ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+                    servers.add(server);
+                    ports.put(route, server.getLocalPort());
+                    replies.add(responders.submit(() -> {
+                        replyThroughSocks(server, route, simultaneous);
+                        return null;
+                    }));
+                }
+                TgWsProxy proxy = new TgWsProxy(config.forProfileTest(0, ports, config.secret));
+                proxies.add(proxy);
                 proxy.start();
                 for (int route : routes) {
-                    probe.check(proxy.localPort(), secret, route);
+                    checks.add(clients.submit(() -> {
+                        probe.check(proxy.localPort(), secret, route);
+                        return null;
+                    }));
                 }
-                for (java.util.concurrent.Future<?> reply : replies) {
-                    reply.get(3, TimeUnit.SECONDS);
-                }
-            } finally {
-                proxy.stop();
+            }
+            for (java.util.concurrent.Future<?> check : checks) {
+                check.get(10, TimeUnit.SECONDS);
+            }
+            for (java.util.concurrent.Future<?> reply : replies) {
+                reply.get(3, TimeUnit.SECONDS);
             }
         } finally {
+            for (TgWsProxy proxy : proxies) {
+                proxy.stop();
+            }
             for (ServerSocket server : servers) {
                 server.close();
             }
+            clients.shutdownNow();
             responders.shutdownNow();
         }
     }
 
-    private static void replyThroughSocks(ServerSocket server, int route) throws IOException {
+    private static void replyThroughSocks(ServerSocket server, int route, CountDownLatch simultaneous)
+            throws IOException, InterruptedException {
         try (Socket socket = server.accept()) {
             socket.setSoTimeout(3000);
             DataInputStream in = new DataInputStream(socket.getInputStream());
@@ -751,6 +767,8 @@ public final class TgProxyUnit {
             byte[] reverse = Mtproto.reversed(keyIv);
             Mtproto.AesCtr write = new Mtproto.AesCtr(Arrays.copyOf(reverse, 32), Arrays.copyOfRange(reverse, 32, 48));
             eq(route, (int) ByteBuffer.wrap(read.update(init)).order(ByteOrder.LITTLE_ENDIAN).getShort(60));
+            simultaneous.countDown();
+            check(simultaneous.await(5, TimeUnit.SECONDS), "все восемь соединений должны прийти одновременно");
             for (int request = 0; request < 2; request++) {
                 byte[] frame = new byte[44];
                 in.readFully(frame);
@@ -796,7 +814,7 @@ public final class TgProxyUnit {
         });
         if (Arrays.asList(args).contains("--probe-loopback")) {
             test("проба MTProto получает по два ответа для обычного и медиа-маршрута", TgProxyUnit::probeLoopback);
-            test("четыре маршрута прокси используют четыре порта SOCKS", TgProxyUnit::splitProxyLoopback);
+            test("два профиля одновременно проверяют по четыре маршрута через свои порты SOCKS", TgProxyUnit::splitProxyLoopback);
         }
         System.out.println("== логика HTTP/2");
         h2Tests();
