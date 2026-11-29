@@ -107,11 +107,26 @@ public class BypassVpnService extends VpnService {
             onNetworkEvent();
         }
     };
-    /** Во время теста default callback относится к самому VPN и может не сообщить о потере его физической сети. */
-    private final ConnectivityManager.NetworkCallback playbackNetworkCallback = new ConnectivityManager.NetworkCallback() {
+    /** VPN может оставаться сетью по умолчанию во время отключения физической сети. */
+    private final ConnectivityManager.NetworkCallback physicalNetworkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+            onNetworkEvent();
+        }
+
+        @Override
+        public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            observePhysicalNetwork(network, true, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
+        }
+
+        @Override
+        public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+            onNetworkEvent();
+        }
+
         @Override
         public void onLost(Network network) {
-            onNetworkEvent();
+            observePhysicalNetwork(network, false, false);
         }
     };
 
@@ -123,7 +138,9 @@ public class BypassVpnService extends VpnService {
     private Network network;
     private boolean tunHasIpv6;
     private boolean networkCallbackRegistered;
-    private boolean playbackNetworkCallbackRegistered;
+    private boolean physicalNetworkCallbackRegistered;
+    private boolean networkValidated;
+    private boolean networkInterrupted;
     /** Порт работающего движка обхода. Нужен самому приложению, например чтобы скачать списки, когда GitHub закрыт. */
     static volatile int enginePort;
     private DnsForwarder dns;
@@ -201,6 +218,18 @@ public class BypassVpnService extends VpnService {
         main.postDelayed(networkSettled, NETWORK_SETTLE_MS);
     }
 
+    private void observePhysicalNetwork(Network observed, boolean available, boolean validated) {
+        runOnWorker(() -> {
+            if (observed.equals(network)) {
+                if (!available || (networkValidated && !validated)) {
+                    networkInterrupted = true;
+                }
+                networkValidated = validated;
+            }
+        });
+        onNetworkEvent();
+    }
+
     /**
      * Без этого соединения остаются привязаны к пропавшей сети: приложения ждут ответа минутами. После перезапуска
      * движка они сразу получают обрыв и переподключаются, а выбор конфига и кэш движка соответствуют новой сети.
@@ -215,19 +244,42 @@ public class BypassVpnService extends VpnService {
             }
             return;
         }
-        Network next = NetKind.physical(this);
-        if (ciadpi == null || next == null || next.equals(network)) {
+        if (ciadpi == null) {
             return;
         }
-        Log.i(TAG, "network changed: " + network + " -> " + next);
+        Network next = NetKind.physical(this);
+        if (next == null) {
+            networkInterrupted = true;
+            return;
+        }
+        if (next.equals(network)) {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(next);
+            if (!networkInterrupted || !isValidated(capabilities)) {
+                return;
+            }
+            Log.i(TAG, "Physical network recovered, rebuilding VPN");
+        } else {
+            Log.i(TAG, "network changed: " + network + " -> " + next);
+        }
         String name = Data.strategyFor(this, NetKind.current(this));
+        releaseEngines();
         start(name);
+    }
+
+    private static boolean isValidated(NetworkCapabilities capabilities) {
+        return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     /** Движок может зависнуть, не завершившись. Тогда приложения остались бы без сети, а служба считала бы, что всё хорошо. */
     private void checkHealth() {
         // человек мог исправить настройки из уведомления, не открывая приложение
         BackgroundChecks.refreshNotification(this);
+        if (tun != null && !TunBridge.TProxyIsRunning()) {
+            Log.w(TAG, "Tunnel worker stopped, rebuilding VPN");
+            restartAfterFailure("VPN-туннель остановился", true);
+            return;
+        }
         Process process = ciadpi;
         if (process == null || port == 0) {
             return;
@@ -237,12 +289,12 @@ public class BypassVpnService extends VpnService {
         } catch (IOException e) {
             if (process == ciadpi) {
                 Log.e(TAG, "ciadpi not responding, restarting");
-                restartAfterFailure("Движок не отвечает");
+                restartAfterFailure("Движок не отвечает", false);
             }
         }
     }
 
-    private void restartAfterFailure(String reason) {
+    private void restartAfterFailure(String reason, boolean rebuildTunnel) {
         if (playbackSession != null) {
             playbackSession.finish("vpn_error");
             restorePlayback(playbackSession);
@@ -253,6 +305,9 @@ public class BypassVpnService extends VpnService {
         if (quickRestarts >= MAX_QUICK_RESTARTS) {
             stop(reason);
             return;
+        }
+        if (rebuildTunnel) {
+            releaseEngines();
         }
         start(strategy != null ? strategy : Data.strategyFor(this, NetKind.current(this)));
     }
@@ -297,6 +352,8 @@ public class BypassVpnService extends VpnService {
             startCiadpi(name, kind);
             lastEngineStart = System.currentTimeMillis();
             network = active;
+            networkValidated = active != null && isValidated(manager.getNetworkCapabilities(active));
+            networkInterrupted = false;
             enginePort = youtubeOnly ? 0 : port;
             boolean ipv6 = hasGlobalIpv6(manager, active);
             if (tun != null && ipv6 != tunHasIpv6) {
@@ -354,15 +411,12 @@ public class BypassVpnService extends VpnService {
             }
             closeTunnel();
             registerNetwork();
-            manager.registerNetworkCallback(new NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build(), playbackNetworkCallback);
-            playbackNetworkCallbackRegistered = true;
             startDns(manager, active);
             int ttl = BypassSettings.fakeTtl(this, NetKind.of(capabilities));
             startCiadpi(Data.vpnArgs(this, request.profile, ttl, ttl > 0, false), active);
             network = active;
+            networkValidated = isValidated(capabilities);
+            networkInterrupted = false;
             enginePort = 0;
             tunHasIpv6 = hasGlobalIpv6(manager, active);
             tun = establish(tunHasIpv6, true);
@@ -425,16 +479,29 @@ public class BypassVpnService extends VpnService {
     }
 
     private void registerNetwork() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
         if (!networkCallbackRegistered) {
-            getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networkCallback);
+            manager.registerDefaultNetworkCallback(networkCallback);
             networkCallbackRegistered = true;
+        }
+        if (!physicalNetworkCallbackRegistered) {
+            manager.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(), physicalNetworkCallback);
+            physicalNetworkCallbackRegistered = true;
         }
     }
 
     private void unregisterNetwork() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
         if (networkCallbackRegistered) {
-            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+            manager.unregisterNetworkCallback(networkCallback);
             networkCallbackRegistered = false;
+        }
+        if (physicalNetworkCallbackRegistered) {
+            manager.unregisterNetworkCallback(physicalNetworkCallback);
+            physicalNetworkCallbackRegistered = false;
         }
     }
 
@@ -471,16 +538,14 @@ public class BypassVpnService extends VpnService {
         }
         strategy = null;
         network = null;
+        networkValidated = false;
+        networkInterrupted = false;
         AppState.set(AppState.Phase.OFF, null, error);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
     private void releaseEngines() {
-        if (playbackNetworkCallbackRegistered) {
-            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(playbackNetworkCallback);
-            playbackNetworkCallbackRegistered = false;
-        }
         enginePort = 0;
         closeTunnel();
         stopCiadpi();
@@ -567,7 +632,7 @@ public class BypassVpnService extends VpnService {
                 worker.execute(() -> {
                     if (process == ciadpi) {
                         Log.e(TAG, "ciadpi exited: " + exit);
-                        restartAfterFailure("Движок завершился с кодом " + exit + ". " + output.toString().trim());
+                        restartAfterFailure("Движок завершился с кодом " + exit + ". " + output.toString().trim(), false);
                     }
                 });
             } catch (RejectedExecutionException serviceAlreadyDestroyed) {

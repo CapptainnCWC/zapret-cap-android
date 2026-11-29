@@ -45,6 +45,9 @@ import java.util.Map;
 public class MainActivity extends Activity implements AppState.Listener {
     private static final int REQUEST_VPN = 1;
     private static final int REQUEST_PLAYBACK_VPN = 5;
+    private static final int REQUEST_PROFILE_IMPORT = 6;
+    private static final int REQUEST_PROFILE_EXPORT = 7;
+    private static final String PENDING_EXPORT = "pending_profile_export";
 
     private final List<String> names = new ArrayList<>();
 
@@ -73,6 +76,7 @@ public class MainActivity extends Activity implements AppState.Listener {
     private TextView tgStatus;
     private TextView tgStrategy;
     private AlertDialog tgProfileDialog;
+    private String pendingExport;
     private TextView updateButton;
     private boolean updateChecking;
     /** Обновление, которое ждёт разрешения на установку: после возврата из настроек оно продолжится само. */
@@ -102,6 +106,7 @@ public class MainActivity extends Activity implements AppState.Listener {
         setContentView(R.layout.activity_main);
         SystemBars.apply(this);
         prefs = BypassVpnService.prefs(this);
+        pendingExport = savedInstanceState == null ? null : savedInstanceState.getString(PENDING_EXPORT);
 
         list = findViewById(R.id.list);
         LayoutInflater inflater = getLayoutInflater();
@@ -127,6 +132,8 @@ public class MainActivity extends Activity implements AppState.Listener {
         updateButton = footer.findViewById(R.id.check_update);
         updateButton.setOnClickListener(v -> checkUpdate(true));
         showUpdateState();
+        header.findViewById(R.id.profile_import).setOnClickListener(v -> openProfileImport());
+        header.findViewById(R.id.profile_export).setOnClickListener(v -> pickProfileToExport());
         tabWifi = header.findViewById(R.id.tab_wifi);
         tabCell = header.findViewById(R.id.tab_cell);
         tabWifi.setOnClickListener(v -> showKind(NetKind.WIFI));
@@ -146,12 +153,7 @@ public class MainActivity extends Activity implements AppState.Listener {
             if (index < 0 || index >= names.size() || Data.generatedFile(this, names.get(index)) == null) {
                 return false;
             }
-            String name = names.get(index);
-            new AlertDialog.Builder(this)
-                    .setTitle(Data.strategyLabel(this, name))
-                    .setItems(new String[]{getString(R.string.profile_send_mail)},
-                            (dialog, item) -> ProfileShare.compose(this, name))
-                    .show();
+            showProfileActions(names.get(index));
             return true;
         });
 
@@ -182,6 +184,12 @@ public class MainActivity extends Activity implements AppState.Listener {
 
         loadStrategies();
         requestNotifications();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(PENDING_EXPORT, pendingExport);
     }
 
     @Override
@@ -484,15 +492,24 @@ public class MainActivity extends Activity implements AppState.Listener {
         for (int i = 0; i < labels.length; i++) {
             labels[i] = TgProxySettings.strategyLabel(this, names.get(i));
         }
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.tg_section_strategy)
-                .setSingleChoiceItems(labels, Math.max(names.indexOf(TgProxySettings.strategy(this)), 0), (dialog, which) -> {
+                .setSingleChoiceItems(labels, Math.max(names.indexOf(TgProxySettings.strategy(this)), 0), (choice, which) -> {
                     TgProxySettings.setStrategy(this, names.get(which));
-                    dialog.dismiss();
+                    choice.dismiss();
                     updateTelegram();
                 })
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
+        dialog.getListView().setOnItemLongClickListener((parent, view, position, id) -> {
+            String name = names.get(position);
+            if (Data.generatedFile(this, name) == null) {
+                return false;
+            }
+            dialog.dismiss();
+            showProfileActions(name);
+            return true;
+        });
     }
 
     private void pickWorkingTgProfile() {
@@ -1137,6 +1154,132 @@ public class MainActivity extends Activity implements AppState.Listener {
         }
     }
 
+    private void showProfileActions(String name) {
+        new AlertDialog.Builder(this)
+                .setTitle(Data.strategyLabel(this, name))
+                .setItems(new String[]{getString(R.string.profile_send_mail), getString(R.string.profile_export),
+                        getString(R.string.profile_delete)}, (dialog, which) -> {
+                    switch (which) {
+                        case 0: ProfileShare.compose(this, name); break;
+                        case 1: openProfileExport(name); break;
+                        case 2: confirmProfileDeletion(name); break;
+                        default: break;
+                    }
+                })
+                .show();
+    }
+
+    private void confirmProfileDeletion(String name) {
+        new AlertDialog.Builder(this)
+                .setMessage(getString(R.string.profile_delete_confirm, Data.strategyLabel(this, name)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.profile_delete, (dialog, which) -> deleteProfile(name))
+                .show();
+    }
+
+    private void deleteProfile(String name) {
+        boolean wasTgStrategy = name.equals(TgProxySettings.strategy(this));
+        boolean restartVpn = AppState.phase != AppState.Phase.OFF
+                && (name.equals(AppState.strategy) || name.equals(Data.strategyFor(this, NetKind.current(this))));
+        try {
+            Data.deleteGenerated(this, name);
+        } catch (IOException e) {
+            Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (wasTgStrategy) {
+            TgProxySettings.setStrategy(this, TgEngine.DIRECT);
+        }
+        loadStrategies();
+        updateTelegram();
+        if (restartVpn) {
+            start();
+        }
+        Toast.makeText(this, R.string.profile_deleted, Toast.LENGTH_SHORT).show();
+    }
+
+    private void openProfileImport() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        openProfilePicker(intent, REQUEST_PROFILE_IMPORT);
+    }
+
+    private void pickProfileToExport() {
+        List<String> profiles = Data.generatedStrategies(this, "auto-");
+        profiles.addAll(Data.generatedStrategies(this, "tg-auto-"));
+        if (profiles.isEmpty()) {
+            Toast.makeText(this, R.string.profile_export_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        profiles.sort((a, b) -> Data.compareNatural(Data.strategyLabel(this, a), Data.strategyLabel(this, b)));
+        String[] labels = new String[profiles.size()];
+        for (int i = 0; i < profiles.size(); i++) {
+            labels[i] = Data.strategyLabel(this, profiles.get(i));
+        }
+        new AlertDialog.Builder(this).setTitle(R.string.profile_export_choose)
+                .setItems(labels, (dialog, which) -> openProfileExport(profiles.get(which)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void openProfileExport(String name) {
+        java.io.File file = Data.generatedFile(this, name);
+        if (file == null || !file.isFile()) {
+            Toast.makeText(this, R.string.profile_share_missing, Toast.LENGTH_LONG).show();
+            return;
+        }
+        pendingExport = name;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/octet-stream")
+                .putExtra(Intent.EXTRA_TITLE, Data.strategyLabel(this, name) + Data.EXT_VPN);
+        if (!openProfilePicker(intent, REQUEST_PROFILE_EXPORT)) {
+            pendingExport = null;
+        }
+    }
+
+    private boolean openProfilePicker(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+            return true;
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, R.string.profile_file_picker_missing, Toast.LENGTH_LONG).show();
+            return false;
+        }
+    }
+
+    private void transferProfile(Uri uri, String exportName) {
+        boolean importing = exportName == null;
+        android.content.Context context = getApplicationContext();
+        new Thread(() -> {
+            String message;
+            boolean imported = false;
+            try {
+                if (importing) {
+                    String name = ProfileTransfer.importFile(context, uri);
+                    message = context.getString(R.string.profile_import_done, Data.strategyLabel(context, name));
+                    imported = true;
+                } else {
+                    ProfileTransfer.exportFile(context, exportName, uri);
+                    message = context.getString(R.string.profile_export_done);
+                }
+            } catch (IOException | RuntimeException e) {
+                message = e.getMessage();
+                if (message == null || e instanceof RuntimeException) {
+                    message = context.getString(importing ? R.string.profile_import_failed : R.string.profile_export_failed);
+                }
+            }
+            String result = message;
+            boolean refresh = imported;
+            runOnUiThread(() -> {
+                if (!isDestroyed()) {
+                    if (refresh) {
+                        loadStrategies();
+                    }
+                    Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "profile-transfer").start();
+    }
+
     private void onStrategyPicked(String name) {
         Data.setStrategyFor(this, editingKind, name);
         adapter.notifyDataSetChanged();
@@ -1158,6 +1301,17 @@ public class MainActivity extends Activity implements AppState.Listener {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_PROFILE_IMPORT || requestCode == REQUEST_PROFILE_EXPORT) {
+            String exportName = pendingExport;
+            if (requestCode == REQUEST_PROFILE_EXPORT) {
+                pendingExport = null;
+            }
+            if (resultCode == RESULT_OK && data != null && data.getData() != null
+                    && (requestCode == REQUEST_PROFILE_IMPORT || exportName != null)) {
+                transferProfile(data.getData(), requestCode == REQUEST_PROFILE_EXPORT ? exportName : null);
+            }
+            return;
+        }
         if (requestCode == REQUEST_PLAYBACK_VPN) {
             if (displayingPlayback != null) {
                 if (resultCode == RESULT_OK) {

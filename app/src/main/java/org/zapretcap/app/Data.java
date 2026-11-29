@@ -24,7 +24,7 @@ import java.util.UUID;
 final class Data {
     static final String YOUTUBE_UDP_PROFILE = "YouTube только UDP";
     static final String EXT_VPN = ".vpn";
-    private static final String PROFILE_LABEL = "# Название: ";
+    static final String PROFILE_LABEL = "# Название: ";
     private static final String[] DIRS = {"strategies", "lists", "fake"};
     /** TTL фейков в конфигах. Если подбор нашёл значение лучше, оно хранится отдельно для каждого конфига. */
     static final String FAKE_TTL = "8";
@@ -130,7 +130,10 @@ final class Data {
         for (String scope : NetKind.scopes(context, kind)) {
             String own = prefs.getString(STRATEGY_KEY_PREFIX + scope, null);
             if (own != null) {
-                return own;
+                File saved = generatedFile(context, own);
+                if (saved == null || saved.isFile()) {
+                    return own;
+                }
             }
         }
         return recommended(kind);
@@ -180,7 +183,8 @@ final class Data {
     static List<String> generatedStrategies(Context context, String prefix) {
         List<String> names = new ArrayList<>();
         File[] generated = generatedDir(context).listFiles(
-                (dir, name) -> name.startsWith(prefix) && name.endsWith(EXT_VPN));
+                (dir, name) -> name.startsWith(prefix) && name.matches("(?:tg-)?auto-[a-f0-9-]{36}\\.vpn")
+                        && new File(dir, name).isFile());
         if (generated != null) {
             for (File file : generated) {
                 names.add(file.getName().substring(0, file.getName().length() - EXT_VPN.length()));
@@ -333,15 +337,19 @@ final class Data {
     static List<String> vpnRules(Context context, String strategy) throws IOException {
         File saved = generatedFile(context, strategy);
         File file = saved == null ? new File(new File(dir(context), "strategies"), strategy + EXT_VPN) : saved;
+        try (InputStream input = new java.io.FileInputStream(file)) {
+            return readVpnRules(input);
+        }
+    }
+
+    static List<String> readVpnRules(InputStream input) throws IOException {
         List<String> lines = new ArrayList<>();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                new java.io.FileInputStream(file), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                line = line.trim();
-                if (!line.isEmpty() && !line.startsWith("#")) {
-                    lines.add(line);
-                }
+        BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+        String line;
+        while ((line = reader.readLine()) != null) {
+            line = line.trim();
+            if (!line.isEmpty() && !line.startsWith("#")) {
+                lines.add(line);
             }
         }
         return lines;
@@ -354,6 +362,25 @@ final class Data {
     static File generatedFile(Context context, String name) {
         return name != null && name.matches("(?:tg-)?auto-[a-f0-9-]{36}")
                 ? new File(generatedDir(context), name + EXT_VPN) : null;
+    }
+
+    static synchronized void deleteGenerated(Context context, String name) throws IOException {
+        File file = generatedFile(context, name);
+        if (file == null || !file.isFile() || !file.delete()) {
+            throw new IOException(context.getString(R.string.profile_share_missing));
+        }
+        // Удаляем выбор профиля со всех сетей. Дальше для них сработает штатный выбор по умолчанию.
+        SharedPreferences prefs = BypassVpnService.prefs(context);
+        SharedPreferences.Editor editor = prefs.edit();
+        for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            String key = entry.getKey();
+            if ((key.startsWith(STRATEGY_KEY_PREFIX) && name.equals(entry.getValue()))
+                    || (key.endsWith(":" + name) && (key.startsWith(TTL_KEY_PREFIX) || key.startsWith(SCORE_KEY_PREFIX)
+                    || key.startsWith("freeze:") || key.startsWith("video:")))) {
+                editor.remove(key);
+            }
+        }
+        editor.apply();
     }
 
     static boolean validProfileLabel(String label) {
@@ -395,7 +422,7 @@ final class Data {
         return saveGenerated(context, label, profile, "tg-auto-");
     }
 
-    private static String saveGenerated(Context context, String label, String profile, String prefix) throws IOException {
+    private static synchronized String saveGenerated(Context context, String label, String profile, String prefix) throws IOException {
         if (!validProfileLabel(label)) {
             throw new IOException(context.getString(R.string.profile_name_invalid));
         }

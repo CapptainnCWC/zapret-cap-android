@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Map;
 
 final class TgRouteProfile {
-    private static final String HEADER = "# tgws-routes-v1";
+    static final String HEADER = "# tgws-routes-v1";
     private static final String ROUTE = "# dc ";
 
     final List<String> fallback;

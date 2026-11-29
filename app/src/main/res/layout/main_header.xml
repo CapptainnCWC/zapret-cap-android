@@ -250,6 +250,29 @@
         android:text="@string/configs_title" />
 
     <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/profile_import"
+            style="@style/TonalButton"
+            android:layout_width="0dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:text="@string/profile_import" />
+
+        <TextView
+            android:id="@+id/profile_export"
+            style="@style/TonalButton"
+            android:layout_width="0dp"
+            android:layout_marginStart="4dp"
+            android:layout_weight="1"
+            android:text="@string/profile_export" />
+    </LinearLayout>
+
+    <LinearLayout
         android:id="@+id/net_tabs"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

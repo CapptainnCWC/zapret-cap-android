@@ -49,16 +49,19 @@ final class TgProxySettings {
     }
 
     static String strategy(Context context) {
-        return prefs(context).getString(STRATEGY, TgEngine.DIRECT);
+        String name = prefs(context).getString(STRATEGY, TgEngine.DIRECT);
+        java.io.File saved = Data.generatedFile(context, name);
+        return saved == null || saved.isFile() ? name : TgEngine.DIRECT;
     }
 
     /** Сохраняет конфиг для прокси и сразу применяет его, если прокси работает. */
     static void setStrategy(Context context, String name) {
-        if (strategy(context).equals(name)) {
+        SharedPreferences prefs = prefs(context);
+        if (name.equals(prefs.getString(STRATEGY, TgEngine.DIRECT))) {
             return;
         }
-        prefs(context).edit().putString(STRATEGY, name).apply();
-        if (prefs(context).getBoolean(ENABLED, false)) {
+        prefs.edit().putString(STRATEGY, name).apply();
+        if (prefs.getBoolean(ENABLED, false)) {
             TelegramProxyService.restart(context);
         }
     }
