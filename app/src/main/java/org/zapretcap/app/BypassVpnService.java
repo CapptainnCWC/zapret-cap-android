@@ -751,7 +751,7 @@ public class BypassVpnService extends VpnService {
                 new Intent(this, BypassVpnService.class).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE);
         Notification notification = builder
                 .setSmallIcon(R.drawable.ic_shield)
-                .setContentTitle(getString(R.string.status_on, name))
+                .setContentTitle(getString(R.string.status_on, Data.strategyLabel(this, name)))
                 .setContentText(getString(NetKind.CELL.equals(NetKind.current(this)) ? R.string.net_cell : R.string.net_wifi))
                 .setContentIntent(open)
                 .setOngoing(true)
