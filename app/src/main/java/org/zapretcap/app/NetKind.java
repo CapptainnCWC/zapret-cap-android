@@ -189,15 +189,16 @@ final class NetKind {
      * Запись по адресам остаётся запасной: имя бывает недоступно, если выключить геолокацию.
      */
     static List<String> scopes(Context context, String kind) {
+        return scopes(kind, WIFI.equals(kind) ? wifiId(context) : null);
+    }
+
+    static List<String> scopes(String kind, WifiId wifi) {
         List<String> scopes = new ArrayList<>();
-        if (WIFI.equals(kind)) {
-            WifiId id = wifiId(context);
-            if (id != null) {
-                if (id.ssid != null) {
-                    scopes.add(WIFI + "#" + hash("ssid:" + id.ssid));
-                }
-                scopes.add(WIFI + "@" + id.id);
+        if (WIFI.equals(kind) && wifi != null) {
+            if (wifi.ssid != null) {
+                scopes.add(WIFI + "#" + hash("ssid:" + wifi.ssid));
             }
+            scopes.add(WIFI + "@" + wifi.id);
         }
         scopes.add(kind);
         return scopes;

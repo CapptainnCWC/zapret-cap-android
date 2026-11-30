@@ -38,6 +38,8 @@ import org.zapretcap.tgproxy.TgWsProxy;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -94,6 +96,7 @@ public class MainActivity extends Activity implements AppState.Listener {
     private final Runnable statsTick = new Runnable() {
         @Override
         public void run() {
+            refreshNetworkUi();
             updateTelegram();
             handler.postDelayed(this, 2000);
         }
@@ -182,6 +185,7 @@ public class MainActivity extends Activity implements AppState.Listener {
         header.findViewById(R.id.tg_open_settings).setOnClickListener(
                 v -> startActivity(new Intent(this, TgProxySettingsActivity.class)));
 
+        refreshNetworkUi();
         loadStrategies();
         requestNotifications();
     }
@@ -208,18 +212,7 @@ public class MainActivity extends Activity implements AppState.Listener {
         } else {
             showUpdateState();
         }
-        // за время, пока экрана не было, телефон мог сменить сеть
-        String kind = NetKind.current(this);
-        if (!kind.equals(lastKind)) {
-            lastKind = kind;
-            showKind(kind);
-        } else if (!NetKind.scopes(this, editingKind).equals(editingScopes)) {
-            // другая Wi-Fi сеть или стало известно её имя: у неё свой выбор и свои итоги подбора
-            showKind(editingKind);
-        } else {
-            // доступ к имени сети мог появиться в настройках, пока приложения не было на экране
-            updateWifiHint();
-        }
+        refreshNetworkUi();
         // работающий движок читает списки и настройки только при запуске
         boolean listsChanged = UserLists.consumeChanged();
         boolean settingsChanged = BypassSettings.consumeChanged();
@@ -274,16 +267,37 @@ public class MainActivity extends Activity implements AppState.Listener {
     }
 
     private String selected() {
-        return Data.strategyFor(this, editingKind);
+        return Data.strategyFor(this, editingKind, editingScopes);
+    }
+
+    private void refreshNetworkUi() {
+        String current = NetKind.current(this);
+        boolean changed = !current.equals(lastKind);
+        String kind = changed ? current : editingKind;
+        NetKind.WifiId wifi = NetKind.WIFI.equals(current) ? NetKind.wifiId(this) : null;
+        List<String> scopes = NetKind.scopes(kind, wifi);
+        if (changed || !scopes.equals(editingScopes)) {
+            showKind(kind, current, scopes);
+        }
+        updateWifiHint(wifi);
     }
 
     /** Показать выбор конфига для сети. Сеть, в которой телефон сейчас, отмечена в названии вкладки. */
     private void showKind(String kind) {
-        editingKind = kind;
-        // какая Wi-Fi сеть сейчас: итоги подбора и выбор хранятся для каждой отдельно
-        editingScopes = NetKind.scopes(this, kind);
-        sortConfigs();
         String current = NetKind.current(this);
+        NetKind.WifiId wifi = NetKind.WIFI.equals(current) ? NetKind.wifiId(this) : null;
+        showKind(kind, current, NetKind.scopes(kind, wifi));
+        updateWifiHint(wifi);
+    }
+
+    private void showKind(String kind, String current, List<String> scopes) {
+        if (!current.equals(lastKind) && AppState.phase == AppState.Phase.ON) {
+            showActiveNetwork(current);
+        }
+        lastKind = current;
+        editingKind = kind;
+        editingScopes = scopes;
+        sortConfigs();
         tabWifi.setSelected(NetKind.WIFI.equals(kind));
         tabCell.setSelected(NetKind.CELL.equals(kind));
         tabWifi.setText(NetKind.WIFI.equals(current)
@@ -293,15 +307,22 @@ public class MainActivity extends Activity implements AppState.Listener {
         adapter.notifyDataSetChanged();
     }
 
-    /** Список длинный: то, что нужно чаще всего, всегда наверху. Порядок не меняется, пока человек выбирает конфиг. */
     private void sortConfigs() {
-        String chosen = selected();
-        String recommended = Data.recommended(editingKind);
-        java.util.Collections.sort(names, (a, b) -> {
-            int rankA = a.equals(chosen) ? 0 : a.equals(recommended) ? 1 : 2;
-            int rankB = b.equals(chosen) ? 0 : b.equals(recommended) ? 1 : 2;
-            return rankA != rankB ? rankA - rankB : Data.compareNatural(a, b);
-        });
+        sortProfileChoices(names, selected(), Data.recommended(editingKind));
+    }
+
+    private void sortProfileChoices(List<String> profiles, String chosen, String recommended) {
+        Map<String, String> customTitles = new HashMap<>();
+        for (String name : profiles) {
+            if (Data.generatedFile(this, name) != null) {
+                customTitles.put(name, Data.strategyLabel(this, name));
+            }
+        }
+        profiles.sort(Comparator.comparing((String name) -> !customTitles.containsKey(name))
+                .thenComparing(name -> !name.equals(chosen))
+                .thenComparing(name -> !name.equals(recommended))
+                .thenComparing(name -> customTitles.getOrDefault(name, name), Data::compareNatural)
+                .thenComparing(Comparator.naturalOrder()));
     }
 
     private void loadStrategies() {
@@ -317,7 +338,11 @@ public class MainActivity extends Activity implements AppState.Listener {
         }
         sortConfigs();
         adapter.notifyDataSetChanged();
-        updateWifiHint();
+    }
+
+    private void showActiveNetwork(String kind) {
+        statusDetail.setText(getString(R.string.status_detail_on, Data.strategyLabel(this, AppState.strategy),
+                getString(NetKind.CELL.equals(kind) ? R.string.net_cell : R.string.net_wifi)));
     }
 
     @Override
@@ -326,8 +351,7 @@ public class MainActivity extends Activity implements AppState.Listener {
         boolean on = phase == AppState.Phase.ON;
         if (on) {
             status.setText(R.string.status_on_short);
-            statusDetail.setText(getString(R.string.status_detail_on, Data.strategyLabel(this, AppState.strategy), getString(
-                    NetKind.CELL.equals(NetKind.current(this)) ? R.string.net_cell : R.string.net_wifi)));
+            showActiveNetwork(NetKind.current(this));
             toggle.setText(R.string.turn_off);
         } else if (phase == AppState.Phase.STARTING) {
             status.setText(R.string.status_starting);
@@ -488,6 +512,7 @@ public class MainActivity extends Activity implements AppState.Listener {
     /** Конфиг прокси выбирается отдельно от основного обхода: с некоторыми конфигами YouTube работает, а Telegram нет. */
     private void pickTgStrategy() {
         java.util.List<String> names = TgProxySettings.strategyChoices(this);
+        sortProfileChoices(names.subList(1, names.size()), TgProxySettings.strategy(this), null);
         String[] labels = new String[names.size()];
         for (int i = 0; i < labels.length; i++) {
             labels[i] = TgProxySettings.strategyLabel(this, names.get(i));
@@ -1044,13 +1069,18 @@ public class MainActivity extends Activity implements AppState.Listener {
 
     /** Какая Wi-Fi сеть сейчас и, если её имя скрыто, кнопка, чтобы дать доступ. */
     private void updateWifiHint() {
-        NetKind.WifiId wifi = NetKind.wifiId(this);
+        updateWifiHint(NetKind.wifiId(this));
+    }
+
+    private void updateWifiHint(NetKind.WifiId wifi) {
         String text = getString(R.string.hint_vpn);
         if (wifi != null) {
             text += " " + (wifi.ssid != null ? getString(R.string.hint_wifi_named, wifi.ssid)
                     : getString(R.string.hint_wifi_network, wifi.gateway));
         }
-        hint.setText(text);
+        if (!text.contentEquals(hint.getText())) {
+            hint.setText(text);
+        }
         boolean backgroundMissing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED;
         wifiNameAccess.setVisibility(wifi != null && (wifi.ssid == null || backgroundMissing) ? View.VISIBLE : View.GONE);

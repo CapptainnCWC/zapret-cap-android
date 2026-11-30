@@ -125,9 +125,13 @@ final class Data {
 
     /** Конфиг для вида сети: выбранный человеком, а если выбора ещё не было, рекомендованный для этой сети. */
     static String strategyFor(Context context, String kind) {
+        return strategyFor(context, kind, NetKind.scopes(context, kind));
+    }
+
+    static String strategyFor(Context context, String kind, List<String> scopes) {
         SharedPreferences prefs = BypassVpnService.prefs(context);
         // своя запись этой сети, а в новой Wi-Fi сети - последний выбор для Wi-Fi
-        for (String scope : NetKind.scopes(context, kind)) {
+        for (String scope : scopes) {
             String own = prefs.getString(STRATEGY_KEY_PREFIX + scope, null);
             if (own != null) {
                 File saved = generatedFile(context, own);
