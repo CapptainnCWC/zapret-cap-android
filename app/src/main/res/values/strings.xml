@@ -90,6 +90,7 @@
     <string name="test_profile_engine_failed">Движок не принял проверяемый конфиг.</string>
     <string name="test_network_retry">Сеть нестабильна. Повторяем тот же вариант…</string>
     <string name="test_network_unstable">Подбор приостановлен из-за нестабильной сети. Запустите его снова после восстановления связи.</string>
+    <string name="tg_test_no_network">Нет подключения для проверки прокси Telegram.</string>
     <string name="test_network_changed">Сеть сменилась во время подбора. Запустите проверку заново.</string>
     <string name="test_chosen">Выбран конфиг %1$s: сайтов %2$d из %3$d, фризов %4$d из %5$d. Без обхода: сайтов %6$d, фризов %7$d.\n\nФризы - соединения с хостингами, застывшие на 16-20 КБ. Проверяются на %8$d адресах, IPSet на время проверки «Все адреса». Можно нажать другой конфиг:</string>
     <string name="test_chosen_sites">Выбран конфиг %1$s. Прошли %2$d из %3$d проверок сайтов.</string>

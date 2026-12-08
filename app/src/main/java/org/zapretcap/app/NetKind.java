@@ -38,15 +38,37 @@ final class NetKind {
      * наш туннель, поэтому им нельзя верить на слово: туннель принимался бы за новую сеть при каждом событии.
      */
     static Network physical(Context context) {
+        return physical(context, null);
+    }
+
+    static Network physical(Context context, Network previous) {
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         Network active = manager.getActiveNetwork();
-        if (isPhysical(manager.getNetworkCapabilities(active))) {
+        NetworkCapabilities activeCaps = manager.getNetworkCapabilities(active);
+        if (isPhysical(activeCaps)) {
             return active;
+        }
+        int uplink = -1;
+        if (activeCaps == null && previous != null) {
+            return null;
+        }
+        if (activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            boolean wifi = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            boolean cell = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            if (wifi != cell) {
+                uplink = wifi ? NetworkCapabilities.TRANSPORT_WIFI : NetworkCapabilities.TRANSPORT_CELLULAR;
+            }
+            if (previous != null) {
+                NetworkCapabilities previousCaps = manager.getNetworkCapabilities(previous);
+                if (isPhysical(previousCaps) && (uplink < 0 || previousCaps.hasTransport(uplink))) {
+                    return previous;
+                }
+            }
         }
         Network fallback = null;
         for (Network network : manager.getAllNetworks()) {
             NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
-            if (isPhysical(capabilities)) {
+            if (isPhysical(capabilities) && (uplink < 0 || capabilities.hasTransport(uplink))) {
                 if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                     return network;
                 }

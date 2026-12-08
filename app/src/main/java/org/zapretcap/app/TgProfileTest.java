@@ -2,6 +2,8 @@ package org.zapretcap.app;
 
 import android.content.Context;
 import android.net.Network;
+import android.net.ConnectivityManager;
+import android.os.SystemClock;
 import android.util.AtomicFile;
 
 import org.zapretcap.tgproxy.MtprotoProbe;
@@ -23,7 +25,6 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutionException;
@@ -53,11 +54,11 @@ final class TgProfileTest {
     private final ProxyConfig config;
     private volatile boolean cancelled;
     private final Consumer<String> progress;
-    private final String kind;
+    private String kind;
     private final List<Integer> routes = new ArrayList<>();
     private final Map<Integer, List<String>> accepted = new LinkedHashMap<>();
     private AtomicFile draft;
-    private final Network network;
+    private Network network;
     private final String probeSecret = ProxyConfig.randomSecret();
     private final byte[] secret;
     private long attempts;
@@ -67,8 +68,6 @@ final class TgProfileTest {
         this.context = context.getApplicationContext();
         this.config = config;
         this.progress = progress;
-        this.kind = NetKind.current(context);
-        this.network = NetKind.physical(context);
         List<Integer> dcs = new ArrayList<>(config.dcRedirects.keySet());
         dcs.removeIf(dc -> dc <= 0 || dc >= 10000);
         if (dcs.isEmpty()) {
@@ -82,6 +81,8 @@ final class TgProfileTest {
     }
 
     Match search(String selected, List<String> profiles) throws IOException, InterruptedException {
+        network = awaitNetwork(true);
+        kind = NetKind.of(context.getSystemService(ConnectivityManager.class).getNetworkCapabilities(network));
         draft = new AtomicFile(File.createTempFile("tgws-", ".vpn", context.getCacheDir()));
         ExecutorService executor = Executors.newFixedThreadPool(PROBES_AT_ONCE);
         try {
@@ -386,11 +387,23 @@ final class TgProfileTest {
     }
 
     private void requireActive() throws IOException, InterruptedException {
-        if (cancelled || Thread.currentThread().isInterrupted()) {
-            throw new InterruptedException();
-        }
-        if (network == null || !Objects.equals(network, NetKind.physical(context))) {
-            throw new IOException(context.getString(R.string.test_network_changed));
+        awaitNetwork(false);
+    }
+
+    private Network awaitNetwork(boolean starting) throws IOException, InterruptedException {
+        long deadline = SystemClock.elapsedRealtime() + 2000;
+        while (true) {
+            if (cancelled || Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException();
+            }
+            Network current = NetKind.physical(context, network);
+            if (current != null && (starting || current.equals(network))) {
+                return current;
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                throw new IOException(context.getString(starting ? R.string.tg_test_no_network : R.string.test_network_changed));
+            }
+            Thread.sleep(200);
         }
     }
 }
