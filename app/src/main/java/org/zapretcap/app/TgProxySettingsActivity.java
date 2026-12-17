@@ -185,6 +185,7 @@ public class TgProxySettingsActivity extends Activity {
                 .setMessage(R.string.tg_test_running)
                 .setPositiveButton(android.R.string.ok, null)
                 .show();
+        dialog.setCanceledOnTouchOutside(false);
         ProxyConfig config = TgProxySettings.load(this);
         new Thread(() -> {
             String text;

@@ -545,6 +545,7 @@ public class MainActivity extends Activity implements AppState.Listener {
                 .setMessage(getString(R.string.tg_profile_start, TgProxySettings.strategyLabel(this, initial)))
                 .setNegativeButton(android.R.string.cancel, null)
                 .create();
+        dialog.setCanceledOnTouchOutside(false);
         TgProfileTest test = new TgProfileTest(this, TgProxySettings.load(this), message ->
                 runOnUiThread(() -> {
                     if (dialog.isShowing()) {
@@ -610,7 +611,7 @@ public class MainActivity extends Activity implements AppState.Listener {
                         });
             }
         }
-        result.show();
+        result.show().setCanceledOnTouchOutside(false);
     }
 
     private void updateTelegram() {
@@ -716,7 +717,7 @@ public class MainActivity extends Activity implements AppState.Listener {
                             checked[freezeOption], selected));
                 })
                 .setNegativeButton(android.R.string.cancel, null)
-                .show();
+                .show().setCanceledOnTouchOutside(false);
     }
 
     private void startTest(ConfigTester.Selection selection) {
@@ -939,6 +940,7 @@ public class MainActivity extends Activity implements AppState.Listener {
                 .setPositiveButton(R.string.profile_save, null)
                 .setNegativeButton(android.R.string.cancel, (ignored, which) -> test.markShown())
                 .create();
+        dialog.setCanceledOnTouchOutside(false);
         saveProfileDialog = dialog;
         dialog.setOnCancelListener(ignored -> test.markShown());
         dialog.setOnDismissListener(ignored -> saveProfileDialog = null);
@@ -973,7 +975,7 @@ public class MainActivity extends Activity implements AppState.Listener {
                     .setMessage(getString(R.string.profile_partial_saved, Data.strategyLabel(this, name)))
                     .setNeutralButton(R.string.profile_send_mail, (dialog, which) -> ProfileShare.compose(this, name))
                     .setPositiveButton(android.R.string.ok, null)
-                    .show();
+                    .show().setCanceledOnTouchOutside(false);
             return;
         }
         boolean sameNetwork = test.sameNetwork();
@@ -1054,6 +1056,7 @@ public class MainActivity extends Activity implements AppState.Listener {
             resultDialog.setNeutralButton(R.string.profile_send_mail, (item, which) -> ProfileShare.compose(this, best.name));
         }
         AlertDialog dialog = resultDialog.show();
+        dialog.setCanceledOnTouchOutside(false);
         rowsView.setOnItemClickListener((parent, view, position, id) -> {
             // первая строка списка - заголовок
             if (sameNetwork && test.sameNetwork()) {
