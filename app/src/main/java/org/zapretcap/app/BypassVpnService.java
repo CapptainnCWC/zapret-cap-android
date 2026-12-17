@@ -419,7 +419,7 @@ public class BypassVpnService extends VpnService {
             networkInterrupted = false;
             enginePort = 0;
             tunHasIpv6 = hasGlobalIpv6(manager, active);
-            tun = establish(tunHasIpv6, true);
+            tun = establish(tunHasIpv6, request);
             setUnderlyingNetworks(new Network[]{active});
             writeTunnelConfig(tunHasIpv6);
             if (!TunBridge.TProxyStartService(tunnelConfig().getPath(), tun.getFd())) {
@@ -670,10 +670,10 @@ public class BypassVpnService extends VpnService {
     }
 
     private ParcelFileDescriptor establish(boolean ipv6) throws Exception {
-        return establish(ipv6, false);
+        return establish(ipv6, null);
     }
 
-    private ParcelFileDescriptor establish(boolean ipv6, boolean includePlayer) throws Exception {
+    private ParcelFileDescriptor establish(boolean ipv6, YoutubePlaybackRequest playback) throws Exception {
         Builder builder = new Builder()
                 .setSession(getString(R.string.app_name))
                 .setMtu(TUN_MTU)
@@ -683,8 +683,14 @@ public class BypassVpnService extends VpnService {
             builder.addAddress(TUN_IPV6, 128).addRoute("::", 0);
         }
         builder.addDnsServer(TUN_DNS);
-        if (includePlayer) {
-            builder.addAllowedApplication(YOUTUBE_PACKAGE);
+        if (playback != null) {
+            boolean included = false;
+            for (String packageName : playback.players.vpnPackages()) {
+                included |= allowInstalledApp(builder, packageName);
+            }
+            if (!included) {
+                throw new IOException(getString(R.string.test_youtube_app_missing));
+            }
         } else if (youtubeOnlyProfile) {
             boolean youtube = allowInstalledApp(builder, YOUTUBE_PACKAGE);
             boolean music = allowInstalledApp(builder, YOUTUBE_MUSIC_PACKAGE);

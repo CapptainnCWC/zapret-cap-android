@@ -721,7 +721,7 @@ public class MainActivity extends Activity implements AppState.Listener {
     }
 
     private void startTest(ConfigTester.Selection selection) {
-        if (selection.youtube && YoutubePlaybackRequest.videoIntent().resolveActivity(getPackageManager()) == null) {
+        if (selection.youtube && YoutubePlaybackRequest.findPlayers(getPackageManager()).vpnPackages().isEmpty()) {
             Toast.makeText(this, R.string.test_youtube_app_missing, Toast.LENGTH_LONG).show();
             return;
         }
@@ -862,21 +862,67 @@ public class MainActivity extends Activity implements AppState.Listener {
                 }
             }
         }
-        if (request.ready) {
-            try {
-                Toast.makeText(this, R.string.test_youtube_return, Toast.LENGTH_LONG).show();
-                request.launched = true;
-                startActivity(YoutubePlaybackRequest.videoIntent());
-            } catch (ActivityNotFoundException e) {
-                request.finish("player_unavailable");
-            }
+        if (!request.ready || playbackChoiceDialog != null || !hasWindowFocus()) {
+            return;
         }
+        if (!request.waitingForLaunchChoice && request.openVideo(this)) {
+            playbackOpened(request);
+        } else if (!request.players.launchers.isEmpty()) {
+            showPlaybackLaunchChoice(request);
+        } else {
+            openPlaybackBrowser(request);
+        }
+    }
+
+    private void showPlaybackLaunchChoice(YoutubePlaybackRequest request) {
+        request.waitingForLaunchChoice = true;
+        AlertDialog.Builder choice = new AlertDialog.Builder(this)
+                .setTitle(R.string.test_youtube_player)
+                .setMessage(R.string.test_youtube_container_hint)
+                .setPositiveButton(R.string.test_youtube_open_container, (dialog, which) -> {
+                    if (request.status != null) {
+                        return;
+                    }
+                    getSystemService(ClipboardManager.class).setPrimaryClip(
+                            ClipData.newPlainText("YouTube", YoutubePlaybackRequest.VIDEO_URL));
+                    if (request.openContainer(this)) {
+                        playbackOpened(request);
+                    } else {
+                        openPlaybackBrowser(request);
+                    }
+                })
+                .setNeutralButton(R.string.test_youtube_skip,
+                        (dialog, which) -> request.finish(YoutubePlaybackRequest.SKIPPED))
+                .setCancelable(false);
+        if (!request.players.browsers.isEmpty()) {
+            choice.setNegativeButton(R.string.test_youtube_open_browser,
+                    (dialog, which) -> openPlaybackBrowser(request));
+        }
+        playbackChoiceDialog = choice.show();
+        playbackChoiceDialog.setOnDismissListener(ignored -> playbackChoiceDialog = null);
+    }
+
+    private void openPlaybackBrowser(YoutubePlaybackRequest request) {
+        if (request.status != null) {
+            return;
+        }
+        if (request.openBrowser(this)) {
+            playbackOpened(request);
+        } else {
+            request.finish("player_unavailable");
+        }
+    }
+
+    private void playbackOpened(YoutubePlaybackRequest request) {
+        request.launched = true;
+        Toast.makeText(this, R.string.test_youtube_return, Toast.LENGTH_LONG).show();
     }
 
     private void showPlaybackChoice(YoutubePlaybackRequest request) {
         playbackChoiceDialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.test_youtube_result_question)
-                .setMessage(R.string.test_youtube_result_hint)
+                .setMessage(request.browserPlayback
+                        ? R.string.test_youtube_browser_result_hint : R.string.test_youtube_result_hint)
                 .setPositiveButton(R.string.test_youtube_yes,
                         (dialog, which) -> request.finish(YoutubePlaybackRequest.CONFIRMED))
                 .setNegativeButton(R.string.test_youtube_no,

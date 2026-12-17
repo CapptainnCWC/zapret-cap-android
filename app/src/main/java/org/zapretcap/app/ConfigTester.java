@@ -7,6 +7,7 @@ import android.os.SystemClock;
 
 import org.json.JSONArray;
 import org.zapretcap.tgproxy.Dialer;
+import org.zapretcap.tgproxy.LocalTestListener;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -580,7 +581,7 @@ final class ConfigTester {
                 requireSameNetwork();
                 draftProfile = String.join("\n", profile) + "\n";
                 draftResult = integrated;
-                log.event("generated_verified", null, "youtube_native_playback", finalYoutubePlaybackConfirmed);
+                log.event("generated_verified", null, "youtube_playback_confirmed", finalYoutubePlaybackConfirmed);
                 return;
             }
             pending = failed;
@@ -927,6 +928,8 @@ final class ConfigTester {
                 failed.add(youtube);
             } else if (YoutubePlaybackRequest.SKIPPED.equals(playbackStatus)) {
                 finalYoutubePlaybackSkipped = true;
+            } else if ("player_unavailable".equals(playbackStatus)) {
+                throw new IOException(context.getString(R.string.test_youtube_video_unavailable));
             } else {
                 throw new IOException(context.getString(R.string.test_youtube_player_failed, playbackStatus));
             }
@@ -936,24 +939,29 @@ final class ConfigTester {
 
     private String verifyPlayback(List<String> profile, String id) throws IOException, InterruptedException {
         requireSameNetwork();
-        YoutubePlaybackRequest request = new YoutubePlaybackRequest(profile, network);
+        YoutubePlaybackRequest.Players players = YoutubePlaybackRequest.findPlayers(context.getPackageManager());
+        if (players.vpnPackages().isEmpty()) {
+            return "player_unavailable";
+        }
+        YoutubePlaybackRequest request = new YoutubePlaybackRequest(profile, network, players);
         playback = request;
         progress = context.getString(R.string.test_youtube_player);
-        log.event("youtube_player_start", id, "player", "native", "verification", "manual");
+        log.event("youtube_player_start", id, "verification", "manual");
         try {
             long deadline = SystemClock.elapsedRealtime() + 40_000;
-            while (!request.launched && SystemClock.elapsedRealtime() < deadline
+            while (!request.launched && !request.waitingForLaunchChoice && SystemClock.elapsedRealtime() < deadline
                     && !request.done.await(250, TimeUnit.MILLISECONDS)) {
                 // MainActivity launches YouTube once the temporary VPN is ready.
             }
             if (request.status == null) {
-                if (!request.launched) {
+                if (!request.launched && !request.waitingForLaunchChoice) {
                     request.finish("player_timeout");
                 } else {
                     request.done.await();
                 }
             }
-            log.event("youtube_player_result", id, "status", request.status, "verification", "manual");
+            log.event("youtube_player_result", id, "status", request.status, "verification", "manual",
+                    "player", request.playerPackage == null ? "" : request.playerPackage);
             return request.status;
         } finally {
             request.finish("cancelled");
@@ -1287,7 +1295,7 @@ final class ConfigTester {
 
         static synchronized Engine start(Context context, List<String> args, int dnsPort) throws IOException, InterruptedException {
             int port;
-            try (ServerSocket socket = new ServerSocket(0)) {
+            try (ServerSocket socket = LocalTestListener.open(1)) {
                 port = socket.getLocalPort();
             }
             Process process = new ProcessBuilder(Data.ciadpiCommand(context, port, dnsPort, args)).redirectErrorStream(true).start();

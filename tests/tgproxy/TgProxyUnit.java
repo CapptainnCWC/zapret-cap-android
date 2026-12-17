@@ -813,6 +813,13 @@ public final class TgProxyUnit {
             }
         });
         if (Arrays.asList(args).contains("--probe-loopback")) {
+            test("проверка занимает другой loopback-порт, если первый занят", () -> {
+                try (ServerSocket occupied = LocalTestListener.open(1);
+                     ServerSocket replacement = LocalTestListener.open(occupied.getLocalPort(), 1)) {
+                    check(replacement.getLocalPort() != occupied.getLocalPort(), "выбран тот же порт");
+                    check(replacement.getInetAddress().isLoopbackAddress(), "порт открыт вне loopback");
+                }
+            });
             test("проба MTProto получает по два ответа для обычного и медиа-маршрута", TgProxyUnit::probeLoopback);
             test("два профиля одновременно проверяют по четыре маршрута через свои порты SOCKS", TgProxyUnit::splitProxyLoopback);
         }

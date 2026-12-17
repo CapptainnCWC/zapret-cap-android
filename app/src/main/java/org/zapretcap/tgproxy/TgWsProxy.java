@@ -152,6 +152,9 @@ public final class TgWsProxy {
     }
 
     private ServerSocket bind() throws IOException {
+        if (config.testingProfile()) {
+            return LocalTestListener.open(128);
+        }
         ServerSocket socket = new ServerSocket();
         try {
             socket.setReuseAddress(true);

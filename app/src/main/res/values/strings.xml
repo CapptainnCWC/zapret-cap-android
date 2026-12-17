@@ -72,7 +72,12 @@
     <string name="test_combined_youtube_confirmed">\nРолик воспроизводился в приложении YouTube.</string>
     <string name="test_combined_youtube_skipped">\nQUIC прошёл, воспроизведение YouTube не проверялось.</string>
     <string name="test_youtube_profile_verified">Профиль «%1$s» прошёл проверку воспроизведения в YouTube.</string>
-    <string name="test_youtube_app_missing">Установите приложение YouTube или снимите этот пункт при подборе.</string>
+    <string name="test_youtube_app_missing">Установите YouTube, GBox или браузер в текущем профиле Android либо снимите этот пункт при подборе.</string>
+    <string name="test_youtube_video_unavailable">Не удалось открыть тестовый ролик YouTube.</string>
+    <string name="test_youtube_container_hint">Откройте YouTube внутри GBox или Gspace. Ссылка на тестовый ролик будет скопирована. Его также можно найти в YouTube по названию «Rick Astley - Never Gonna Give You Up».</string>
+    <string name="test_youtube_open_container">Скопировать и открыть</string>
+    <string name="test_youtube_open_browser">В браузере</string>
+    <string name="test_youtube_browser_result_hint">Загрузилась ли страница и воспроизводится ли тестовый ролик в браузере?</string>
     <string name="test_youtube_return">Проверьте ролик и вернитесь в Zapret Cap.</string>
     <string name="test_youtube_result_question">YouTube работает?</string>
     <string name="test_youtube_result_hint">Загрузилась ли страница и воспроизводится ли тестовый ролик?</string>
@@ -220,6 +225,7 @@
     <string name="tg_profile_none">Рабочий профиль для обоих маршрутов не найден.</string>
     <string name="tg_profile_error">Ошибка при проверке · %1$s</string>
     <string name="tg_profile_engine_failed">Не удалось запустить ciadpi</string>
+    <string name="tg_test_port_unavailable">Не удалось занять временный локальный порт для проверки прокси.</string>
     <string name="tg_profile_media_note">Ответ Telegram подтверждает доступность медиа-маршрута. Тест не измеряет загрузку файлов.</string>
     <string name="tg_profile_select">Выбрать профиль</string>
     <string name="tg_strategy_direct">Без обхода</string>

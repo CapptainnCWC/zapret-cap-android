@@ -17,6 +17,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.BindException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -204,6 +205,9 @@ final class TgProfileTest {
                 }
             }
             if (runs.isEmpty() && launchFailure != null) {
+                if (launchFailure instanceof BindException) {
+                    throw new IOException(error(launchFailure), launchFailure);
+                }
                 throw launchFailure;
             }
             for (int remaining = futures.size(); remaining > 0; remaining--) {
@@ -377,6 +381,9 @@ final class TgProfileTest {
     }
 
     private String error(IOException failure) {
+        if (failure instanceof BindException) {
+            return context.getString(R.string.tg_test_port_unavailable);
+        }
         if (failure instanceof SocketTimeoutException) {
             return context.getString(R.string.tg_profile_timeout);
         }
